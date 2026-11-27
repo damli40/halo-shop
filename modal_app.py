@@ -68,6 +68,7 @@ RUNS = {
     "smoke": {"config": "configs/smoke.yaml", "rows": 16, "seed": 1, "split": "train"},
     "train": {"config": "configs/train.yaml", "rows": 2000, "seed": 1, "split": "train"},
     "pilot": {"config": "configs/pilot.yaml", "rows": 160, "seed": 1, "split": "train"},
+    "pilot-hint": {"config": "configs/pilot-hint.yaml", "rows": 160, "seed": 1, "split": "train"},
 }
 
 # Paths inside the image.
