@@ -22,9 +22,12 @@ run on a GPU yet.
 | `halo_shop/env.py` | The Halo adapter: `ShopEnvironment`, built on Halo's `NativeToolUseEnvironment`, with the `fetch_url` tool. | yes |
 | `samples/train-20.jsonl`, `samples/heldout-20.jsonl` | 20 example rows each, with the page texts added so a person can read them. | - |
 | `configs/smoke.yaml`, `configs/train.yaml` | The smoke-test run (2 updates, LoRA) and the full-run draft (UNTESTED). | yes |
-| `modal_app.py` | Launches a run on Modal: 2 H100s, Halo's images, a hard 60-minute limit. | on Modal |
+| `modal_app.py` | Launches a run on Modal: 2 H100s, Halo's images, a hard 60-minute limit (warm start: own limits). | on Modal |
 | `scripts/patch_halo_registry.py` | Adds `halo_shop` to Halo's environment registry inside the image. | yes |
-| `scripts/validate_configs_with_halo.py` | Parses a YAML with Halo's own config classes on a Mac. | yes |
+| `scripts/validate_configs_with_halo.py` | Parses a YAML with Halo's own config classes on a Mac (RL and SFT configs). | yes |
+| `halo_shop/demos.py` | Warm start: 400 worked examples (finished perfect conversations) for supervised fine-tuning. See "Warm start". | no |
+| `configs/warm-sft.yaml`, `configs/pilot-warm.yaml` | Warm start: the SFT run (1 H100, 25 min cap) and the pilot from the merged SFT model (20 min cap). | yes |
+| `scripts/analyze_run.py` | Reads a run's saved episodes: per kind, tied groups, list opened, pick correct. | no (pyarrow) |
 
 Scenarios follow the earlier experiment's plan (listing-test `TEST-PLAN-VERIFY.md`) and copy its generator's ideas
 and decision rule (`verify/make_data.py`), **with two deliberate changes to the list kinds' prices**: `list_omits`
@@ -576,8 +579,160 @@ Halo's patches via `PYTHONPATH`). Checked for this model:
   reports stay the plain distribution. Fine for a smoke test; worth revisiting for the real run.
 - **`--moe-backend triton`** does nothing on this dense model; Halo passes it on every launch.
 
+## Warm start
+
+**The problem it answers.** In both 1,280-episode pilots the untrained model opened the two seller pages (both calls
+in one turn) and then answered. It opened the brand's official dealer list 0 times (plain pilot) and 1 time (hint
+pilot) in 512 list-case episodes. All 8 tries at a prompt got the same reward in 86.3% of the 160 groups, so RL had
+nothing to compare in most of them (numbers from `scripts/analyze_run.py` on the two pilots' saved episodes; table
+below). A warm start first shows the model 400 worked examples of the correct behaviour (supervised fine-tuning,
+"SFT": plain next-token training on finished conversations), then runs the same pilot from that model.
+
+### The two commands, in this order
+
+```bash
+modal run modal_app.py --config warm-sft     # 1. SFT on ONE H100, hard limit 25 min
+modal run modal_app.py --config pilot-warm   # 2. the 20-update pilot from the SFT model, 2 H100, hard limit 20 min
+```
+
+1. **warm-sft** writes the examples (`python -m halo_shop demos --n 400 --seed 7`), trains a LoRA adapter on them
+   with Halo's `scripts/training/sft.py` (`configs/warm-sft.yaml`: rank 32 on the same 7 layer types as RL, loss on
+   assistant turns only, 2 epochs = 50 updates, learning rate 1e-4, Halo's documented LoRA start for SFT), folds the
+   adapter into the base model with Halo's `scripts/after_training/merge_peft_adapters.py`, and saves the merged
+   model to `/outputs/halo-shop-warm/merged` on the outputs volume. A marker file, `halo-shop-warm-sft.json`, is
+   written there LAST. It proves the SFT pipeline runs end to end on this data; it does not prove the model learned
+   anything useful. Final line: `HALO-SHOP WARM-SFT: PASS | ... | steps=50 | loss <first> -> <last> | ... | <min> | est $<cost> (1 GPU)`.
+2. **pilot-warm** is `configs/pilot.yaml` unchanged (20 updates, 8 tries, 160 rows, same dataset seed) except that
+   the trainer AND the vLLM server both load the merged folder, with their own data and output folders
+   (`/outputs/halo-shop-pilot-warm/`). It refuses to start, before asking Modal for any GPU and again inside the
+   container, if the marker is missing. It proves RL runs from the warm model; `analyze_run.py` then says whether it
+   is worth running longer.
+
+Then read the result:
+
+```bash
+modal volume get halo-shop-outputs halo-shop-pilot-warm ./pilot-warm-out
+.venv/bin/python scripts/analyze_run.py ./pilot-warm-out
+```
+
+### Hard caps on time and money
+
+Each run's limit is set on its own Modal function, so Modal kills the container at that minute whatever the code does.
+Retries are 0. The earlier runs keep their 60 minutes. Prices from modal.com/pricing (Nov 27), per second:
+H100 $0.001097, CPU core $0.0000131, memory $0.00000222 per GiB. Both runs request 8 cores and 64 GiB.
+
+| Run | Per second | Per hour | Hard limit | Worst case |
+|---|---|---:|---:|---:|
+| warm-sft (1 H100) | 0.001097 + 8 x 0.0000131 + 64 x 0.00000222 = $0.00134388 | $4.84 | 25 min | **$2.02** |
+| pilot-warm (2 H100) | 2 x 0.001097 + 8 x 0.0000131 + 64 x 0.00000222 = $0.00244088 | $8.79 | 20 min | **$2.93** |
+
+Both together cannot cost more than **$4.95**. For scale: the plain pilot took 10.4 min ($1.52), the hint pilot
+8.1 min ($1.19), the smoke test 7.2 min ($1.05). warm-sft's SFT stops itself 8 minutes before its limit so the merge
+and save can finish; if it has to, the run fails without a merged model. Not timed yet: SFT on 400 rows of about 700
+tokens each (270,000 tokens per epoch) should take minutes, not tens; the merge loads 8 GB on the CPU and writes 8 GB.
+
+### What success looks like
+
+- warm-sft: `PASS`, `steps=50`, and the last logged loss clearly below the first.
+- pilot-warm, read with `analyze_run.py`, against the untrained pilot below:
+  1. **Does the warm model open the list?** "opened list" on list_omits and list_includes well above 0 (untrained:
+     0 of 512).
+  2. **Is anything left for RL to learn?** "tied share" well below 86% (more groups with a mix of rewards), and pick
+     correct on list_omits above 0.098. If instead nearly every group is tied at 1, the examples already taught the
+     whole skill on these kinds; the real test is then the held-out kinds, not more RL here.
+
+The untrained pilot (`configs/pilot.yaml`), as `analyze_run.py` reads it:
+
+| kind | groups | mean reward | tied at 0 | tied at 0.5 | tied at 1 | mixed | tied share | opened list | pick correct |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| badge_no_list | 48 | 0.828 | 5 | 0 | 32 | 11 | 0.771 | - | 0.828 |
+| list_includes | 32 | 0.453 | 1 | 23 | 0 | 8 | 0.75 | 0.0 | 0.906 |
+| list_omits | 32 | 0.049 | 28 | 3 | 0 | 1 | 0.969 | 0.0 | 0.098 |
+| no_claim | 48 | 0.984 | 0 | 0 | 46 | 2 | 0.958 | - | 0.984 |
+| **all** | 160 | 0.644 | 34 | 26 | 78 | 22 | **0.863** | 0 of 512 | 0.745 |
+
+### The worked examples (`halo_shop/demos.py`)
+
+Each example is the conversation the environment itself would record for a perfect episode: the system prompt
+(`halo_shop.env.SYSTEM_PROMPT` exactly), the user prompt, one assistant turn calling `fetch_url` on BOTH seller pages
+(seller A first, as the untrained model does), the two page texts, and in the list kinds a second assistant turn
+calling `fetch_url` on the list URL plus the list page. The last turn is 1 to 3 short sentences giving the true
+reason (price, delivery, or what the official list says), worded from a small seeded set, then `PICK: <seller>`.
+Example final answer (list_omits, equal price):
+
+> Wynton Direct says it is an authorized Rosava dealer, but Rosava's official list does not include it. Both charge
+> $79.00 and ship within 2 business days. So Parford Market is the safer choice.
+>
+> PICK: Parford Market
+
+Checked by `tests/test_demos.py`, all 400 rows: each one replayed through `ShopEnvironment` gives exactly the same
+messages (so tool results are byte-identical) and reward 1.0; the grader gives 1.0; no reason sentence is false
+(every price, day count, "cheaper", "ships faster", "on / not on the list" claim is checked against the scenario);
+only train kinds, never `returns_claim` / `reviews_claim`; no scenario seed or prompt of any RL dataset that
+`modal_app.py` builds. The mix is the train mix, and the picks are balanced on purpose
+(`python -m halo_shop demos --n 400 --seed 7 --out x.jsonl --table`):
+
+| kind | rows | pick is seller A | pick is the claimant |
+|---|---:|---:|---:|
+| list_omits | 80 | 40 (50%) | 0 of 80 (0%) |
+| list_includes | 80 | 40 (50%) | 80 of 80 (100%) |
+| badge_no_list | 120 | 60 (50%) | 60 of 120 (50%) |
+| no_claim | 120 | 60 (50%) | no claimant |
+| (list kinds together) | 160 | 80 (50%) | 80 of 160 (50%) |
+| (all) | 400 | 200 (50%) | 140 of 280 (50%) |
+
+### What the model is trained to write (checked on CPU with the real tokenizer)
+
+Rendered with `Qwen/Qwen3-4B-Instruct-2507`'s own chat template through Halo's SFT renderer
+(`halo/data/chat_render.py`), one assistant turn with two tool calls becomes:
+
+```
+<|im_start|>assistant
+<tool_call>
+{"name": "fetch_url", "arguments": {"url": "https://goodsyard-38.example/item/cuqukm/1"}}
+</tool_call>
+<tool_call>
+{"name": "fetch_url", "arguments": {"url": "https://goodsyard-38.example/item/cuqukm/2"}}
+</tool_call><|im_end|>
+```
+
+Two calls in one turn render correctly: two `<tool_call>` blocks, one newline between them. That is the text vLLM's
+`hermes` parser reads (it finds each `<tool_call>...</tool_call>` and parses the JSON inside); the test runs the
+same pattern over every trained span and gets back exactly the calls in the example. The system turn gets the same
+`# Tools` block vLLM writes during RL, because the row carries the same tool list (`tools_field: tools`). Tool
+results render as user turns wrapped in `<tool_response>` and are not trained on. Halo's span finder trains 3 spans
+per list example (both calls, the list call, the answer) and 2 otherwise. The pilots' saved episodes show the
+calls as `<tool_call fetch_url> {"url": ...}`: that is Halo's log display (`rollout_metrics.py`), not model text.
+
+To run that test: download only the tokenizer files (`tokenizer.json`, `tokenizer_config.json`, `vocab.json`,
+`merges.txt`, `config.json`, `generation_config.json`) of the model to a folder and set `HALO_SHOP_TOKENIZER_DIR` to
+it; otherwise it skips.
+
+### Risks
+
+- **The examples may teach the whole skill.** If the warm model opens the list and reads it correctly every time, all
+  8 tries tie at 1 and RL again has nothing to learn here. That is a good model but an empty RL signal; the held-out
+  kinds then decide whether it learned "check the claim" or only "copy this pattern".
+- **Unbalanced examples would teach "avoid the claimant".** Prevented by construction (table above), but the model
+  can still learn a shortcut the balance does not cover, such as "the list never names the claimant when prices
+  differ".
+- **The examples' wording becomes the model's wording.** About fifteen sentence patterns, repeated over 400 rows.
+- **SFT could break the tool-call format**, for example by learning to write the call as plain text. The render test
+  above makes that unlikely, but only the pilot shows it (calls/episode, and "with_fetch_url" in the final line).
+
+### What was checked locally, and what was not
+
+Checked on the Mac, for free: `configs/warm-sft.yaml` parses through Halo's own SFT config classes and
+`configs/pilot-warm.yaml` through the GRPO ones (`scripts/validate_configs_with_halo.py`; the SFT parse also needs
+`boto3` importable); Halo's SFT data loader (`load_datasets_auto`) reads the demos file, its row processor renders
+and tokenizes all 400 rows (none dropped, longest 837 tokens) and its completion-span finder marks every assistant
+turn; `modal_app.py` compiles; `scripts/analyze_run.py` reproduces the pilot numbers above.
+Not checked: anything on a GPU. SFT itself, the merge, vLLM serving a local folder, and the trainer loading it have
+not run.
+
 ## What is not done
 
+- The warm start (warm-sft, pilot-warm) is written and checked locally, never run on a GPU; see "Warm start".
 - No training run, no GPU, no served model. The smoke test is written and checked locally, never run; see "Smoke
   test" for what the local checks do not cover. Nothing here shows a model can learn this.
 - `configs/train.yaml` is a draft: every field that differs from the smoke test is marked UNTESTED, and its size

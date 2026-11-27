@@ -1,7 +1,15 @@
-"""Run a halo-shop reinforcement-learning job on Modal: one container, 2 GPUs, a hard 60-minute limit.
+"""Run a halo-shop job on Modal. RL runs: one container, 2 GPUs, a hard 60-minute limit (20 for pilot-warm).
 
     modal run modal_app.py                  # the smoke test (configs/smoke.yaml): 2 training updates, then stop
     modal run modal_app.py --config train   # the full-run draft (configs/train.yaml), UNTESTED
+    modal run modal_app.py --config warm-sft     # WARM START 1/2: SFT on 400 worked examples, ONE H100, hard 25 min
+    modal run modal_app.py --config pilot-warm   # WARM START 2/2: the pilot from the merged SFT model, hard 20 min
+
+The warm-sft run (function `warm_sft`, below the RL function) builds the examples (`python -m halo_shop demos`), runs
+Halo's scripts/training/sft.py on GPU 0, merges the last adapter into the base model with
+scripts/after_training/merge_peft_adapters.py, saves the merged model to /outputs/halo-shop-warm/merged with a marker
+file written last, and prints ONE final line starting "HALO-SHOP WARM-SFT:". pilot-warm refuses to start (before any
+GPU is asked for, and again inside the container) unless that marker exists.
 
 What happens inside the container, in order (each step logs a "[halo-shop] STAGE <name>" line):
   1. checks: 2 H100-class GPUs are visible, both Python stacks load and can use the GPU;
@@ -23,7 +31,10 @@ No secrets live in this file. The model is public; a Hugging Face token is optio
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
+import shutil
 import subprocess
 import threading
 import time
@@ -46,6 +57,10 @@ VLLM_IMAGE = "%s/%s:vllm-%s-%s" % (REGISTRY, REPOSITORY, VLLM_VERSION, HALO_RELE
 MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 GPU = "H100:2"
 TIMEOUT_SECONDS = 60 * 60                      # HARD limit: Modal kills the container at 60 minutes
+SFT_GPU = "H100"                               # warm-sft: ONE H100 (SFT needs no vLLM server)
+SFT_TIMEOUT_SECONDS = 25 * 60                  # HARD limit of the warm-sft function
+PILOT_WARM_TIMEOUT_SECONDS = 20 * 60           # HARD limit of the pilot-warm function (the plain pilot took 10.4 min)
+SFT_MERGE_MARGIN_SECONDS = 8 * 60              # warm-sft: stop SFT this long before the hard limit, to merge and save
 TRAIN_DEADLINE_MARGIN_SECONDS = 4 * 60         # stop training this long before the hard limit, to log and save
 GPU_WAIT_MINUTES = 15                          # give up (cancel, nothing billed) if no GPUs start within this
 VLLM_START_TIMEOUT_SECONDS = 15 * 60
@@ -63,13 +78,22 @@ PRICE_H100_PER_S = 0.001097
 PRICE_CPU_CORE_PER_S = 0.0000131
 PRICE_MEM_GIB_PER_S = 0.00000222
 
-# Which YAML and which dataset build each run uses. The YAML's `dataset:` path must end in train-<rows>.jsonl.
+# Which YAML and which dataset build each run uses. An RL YAML's `dataset:` path must end in train-<rows>.jsonl.
+# Every RL dataset here must also be listed in halo_shop.demos.RL_DATASETS (tests/test_demos.py checks it), so the
+# worked examples never contain an RL prompt.
 RUNS = {
     "smoke": {"config": "configs/smoke.yaml", "rows": 16, "seed": 1, "split": "train"},
     "train": {"config": "configs/train.yaml", "rows": 2000, "seed": 1, "split": "train"},
     "pilot": {"config": "configs/pilot.yaml", "rows": 160, "seed": 1, "split": "train"},
     "pilot-hint": {"config": "configs/pilot-hint.yaml", "rows": 160, "seed": 1, "split": "train"},
+    "pilot-warm": {"config": "configs/pilot-warm.yaml", "rows": 160, "seed": 1, "split": "train", "warm": True},
+    # SFT, not RL: `demos` worked examples from `python -m halo_shop demos --seed <seed>`; the YAML's dataset path must
+    # end in demos-<demos>.jsonl.
+    "warm-sft": {"config": "configs/warm-sft.yaml", "demos": 400, "seed": 7, "sft": True},
 }
+# Where warm-sft saves the merged model, and the file it writes there LAST (so its presence means the save finished).
+WARM_MERGED_DIR = "/outputs/halo-shop-warm/merged"
+WARM_MARKER = "halo-shop-warm-sft.json"
 
 # Paths inside the image.
 WORKSPACE = "/workspace"                       # Halo's source tree in the trainer image (on its PYTHONPATH)
@@ -86,7 +110,7 @@ VLLM_PORT = 8000
 # `command:`, and the Qwen3-4B-Instruct-2507 `docker run` line in agent-docs/infrastructure/rollout-servers.md,
 # "Running it"), minus the ones that are empty by default there.
 VLLM_ARGS = [
-    MODEL,
+    MODEL,  # replaced at run time by the YAML's model_name_or_path (the same id for every run but pilot-warm)
     "--port", str(VLLM_PORT),
     "--tensor-parallel-size", "1",
     "--gpu-memory-utilization", "0.85",
@@ -289,7 +313,7 @@ CUDA_PROBE = ("import torch; assert torch.cuda.is_available(), 'torch sees no GP
               "print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))")
 
 
-def pick_library_path(base: dict) -> str:
+def pick_library_path(base: dict, with_vllm: bool = True) -> str:
     """The trainer image puts CUDA's forward-compatibility libraries on LD_LIBRARY_PATH; NVIDIA's entrypoint
     normally removes them when the machine's driver is new enough. Try as-is, then without them."""
     ld = base.get("LD_LIBRARY_PATH", "")
@@ -297,7 +321,8 @@ def pick_library_path(base: dict) -> str:
     errors = []
     for candidate in (ld, without_compat):
         ok = True
-        for name, py, env_fn in (("trainer", "python", trainer_env), ("vLLM", VLLM_PY, vllm_env)):
+        stacks = (("trainer", "python", trainer_env), ("vLLM", VLLM_PY, vllm_env))
+        for name, py, env_fn in (stacks if with_vllm else stacks[:1]):
             r = subprocess.run([py, "-c", CUDA_PROBE], env=env_fn(base, candidate), capture_output=True, text=True,
                                timeout=300)
             if r.returncode != 0:
@@ -311,15 +336,15 @@ def pick_library_path(base: dict) -> str:
                              + " | ".join(errors))
 
 
-def check_gpus() -> str:
+def check_gpus(count: int = 2) -> str:
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
                              capture_output=True, text=True, timeout=60).stdout.strip()
     except Exception as e:
         raise Stop("gpu_check", "nvidia-smi did not run (%s): no GPU in this container" % e)
     gpus = [g for g in out.splitlines() if g.strip()]
-    if len(gpus) < 2 or not all(("H100" in g or "H200" in g) for g in gpus):
-        raise Stop("gpu_check", "expected 2 H100 GPUs, got: %s" % (out or "none"))
+    if len(gpus) < count or not all(("H100" in g or "H200" in g) for g in gpus):
+        raise Stop("gpu_check", "expected %d H100 GPU(s), got: %s" % (count, out or "none"))
     return out
 
 
@@ -369,15 +394,38 @@ def summarize_episodes(output_dir: str) -> dict:
             "mean_reward": round(sum(rewards) / len(rewards), 3) if rewards else None}
 
 
-def estimate_cost(seconds: float) -> float:
-    per_s = 2 * PRICE_H100_PER_S + CPU_CORES * PRICE_CPU_CORE_PER_S + (MEMORY_MIB / 1024) * PRICE_MEM_GIB_PER_S
+def estimate_cost(seconds: float, gpus: int = 2) -> float:
+    per_s = gpus * PRICE_H100_PER_S + CPU_CORES * PRICE_CPU_CORE_PER_S + (MEMORY_MIB / 1024) * PRICE_MEM_GIB_PER_S
     return round(seconds * per_s, 2)
 
 
-# ---- The GPU function ------------------------------------------------------------------------------------------
+def warm_model_problem(merged_dir: str = WARM_MERGED_DIR) -> str | None:
+    """None if warm-sft's merged model is complete on the (mounted) volume, else a plain reason."""
+    d = Path(merged_dir)
+    if not (d / WARM_MARKER).exists():
+        return ("the warm-start model is missing: %s has no %s. Run `modal run modal_app.py --config warm-sft` first "
+                "and wait for 'HALO-SHOP WARM-SFT: PASS'." % (merged_dir, WARM_MARKER))
+    missing = [n for n in ("config.json", "tokenizer_config.json") if not (d / n).exists()]
+    if missing or not list(d.glob("*.safetensors")):
+        return "the warm-start folder %s is incomplete (missing %s)" % (merged_dir, missing or "*.safetensors")
+    return None
+
+
+# ---- The GPU functions -----------------------------------------------------------------------------------------
+# Each run's hard limit is set on its own Modal function, so Modal itself kills the container at that limit.
 @app.function(image=image, gpu=GPU, timeout=TIMEOUT_SECONDS, retries=0, cpu=CPU_CORES, memory=MEMORY_MIB,
               volumes={VOLUME_MOUNT: outputs, HF_CACHE_MOUNT: hf_cache}, secrets=_secrets)
 def train(run: str, run_id: str) -> dict:
+    return _rl_run(run, run_id, TIMEOUT_SECONDS)
+
+
+@app.function(image=image, gpu=GPU, timeout=PILOT_WARM_TIMEOUT_SECONDS, retries=0, cpu=CPU_CORES, memory=MEMORY_MIB,
+              volumes={VOLUME_MOUNT: outputs, HF_CACHE_MOUNT: hf_cache}, secrets=_secrets)
+def train_pilot_warm(run: str, run_id: str) -> dict:
+    return _rl_run(run, run_id, PILOT_WARM_TIMEOUT_SECONDS)
+
+
+def _rl_run(run: str, run_id: str, timeout_s: int) -> dict:
     t0 = time.time()
     status = modal.Dict.from_name(STATUS_DICT_NAME, create_if_missing=True)
     status[run_id] = "running"
@@ -387,6 +435,12 @@ def train(run: str, run_id: str) -> dict:
     result = {"run": run, "run_id": run_id, "verdict": "FAIL", "stage": stage}
     run_dir = None
     try:
+        if spec.get("warm"):
+            stage = "warm_model_check"
+            why = warm_model_problem()
+            if why:
+                raise Stop(stage, why)
+            say("warm-start model found at %s" % WARM_MERGED_DIR)
         stage = "gpu_check"
         say("STAGE gpu_check")
         say("GPUs: " + check_gpus().replace("\n", " | "))
@@ -419,16 +473,23 @@ def train(run: str, run_id: str) -> dict:
                           "building the dataset")
         say(out.strip())
 
-        stage = "model_download"
-        say("STAGE model_download (%s into the %s volume; skipped if cached)" % (MODEL, HF_CACHE_VOLUME_NAME))
-        run_checked(["python", "-c", "from huggingface_hub import snapshot_download; "
-                     "print(snapshot_download(%r))" % MODEL], trainer_env(base, ld_path), stage,
-                    "downloading the model", timeout=1800)
-        hf_cache.commit()
+        served = cfg["model_name_or_path"]
+        if spec.get("warm"):
+            if served != WARM_MERGED_DIR:
+                raise Stop("config", "%s: model_name_or_path is %r, expected the warm-start folder %s"
+                           % (cfg_path, served, WARM_MERGED_DIR))
+            say("STAGE model_download skipped: the trainer and vLLM both read %s" % served)
+        else:
+            stage = "model_download"
+            say("STAGE model_download (%s into the %s volume; skipped if cached)" % (MODEL, HF_CACHE_VOLUME_NAME))
+            run_checked(["python", "-c", "from huggingface_hub import snapshot_download; "
+                         "print(snapshot_download(%r))" % served], trainer_env(base, ld_path), stage,
+                        "downloading the model", timeout=1800)
+            hf_cache.commit()
 
         stage = "vllm_start"
-        say("STAGE vllm_start (GPU %s)" % VLLM_GPU)
-        vllm = Proc("vllm", [VLLM_PY, VLLM_CLI, "serve", *VLLM_ARGS], vllm_env(base, ld_path), "/tmp",
+        say("STAGE vllm_start (GPU %s, serving %s)" % (VLLM_GPU, served))
+        vllm = Proc("vllm", [VLLM_PY, VLLM_CLI, "serve", served, *VLLM_ARGS[1:]], vllm_env(base, ld_path), "/tmp",
                     log_dir / "vllm.log")
         procs.append(vllm)
         wait_for_health(vllm, time.time() + VLLM_START_TIMEOUT_SECONDS)
@@ -440,7 +501,7 @@ def train(run: str, run_id: str) -> dict:
                                  "scripts/training/grpo/environmental.py", cfg_path],
                        trainer_env(base, ld_path), WORKSPACE, log_dir / "train.log")
         procs.append(trainer)
-        deadline = t0 + TIMEOUT_SECONDS - TRAIN_DEADLINE_MARGIN_SECONDS
+        deadline = t0 + timeout_s - TRAIN_DEADLINE_MARGIN_SECONDS
         while trainer.p.poll() is None:
             if vllm.p.poll() is not None:
                 raise Stop(stage, "the vLLM server died during training (code %s). Last lines:\n%s"
@@ -508,17 +569,207 @@ def train(run: str, run_id: str) -> dict:
     return result
 
 
+# ---- The warm-start SFT function (ONE GPU) ---------------------------------------------------------------------
+SFT_LOSS = re.compile(r"'loss': '?([0-9]+(?:\.[0-9]+)?(?:e-?[0-9]+)?)")
+
+
+def sft_expected_steps(cfg: dict, rows: int) -> int:
+    per_step = int(cfg["per_device_train_batch_size"]) * int(cfg.get("gradient_accumulation_steps", 1))
+    return math.ceil(rows / per_step) * math.ceil(float(cfg["num_train_epochs"]))
+
+
+@app.function(image=image, gpu=SFT_GPU, timeout=SFT_TIMEOUT_SECONDS, retries=0, cpu=CPU_CORES, memory=MEMORY_MIB,
+              volumes={VOLUME_MOUNT: outputs, HF_CACHE_MOUNT: hf_cache}, secrets=_secrets)
+def warm_sft(run: str, run_id: str) -> dict:
+    """Build the worked examples, run Halo's SFT on GPU 0, merge the adapter, save the merged model with a marker."""
+    t0 = time.time()
+    hard_end = t0 + SFT_TIMEOUT_SECONDS
+    status = modal.Dict.from_name(STATUS_DICT_NAME, create_if_missing=True)
+    status[run_id] = "running"
+    spec = RUNS[run]
+    stage = "start"
+    procs: list[Proc] = []
+    result = {"run": run, "run_id": run_id, "verdict": "FAIL", "stage": stage}
+    run_dir = None
+    try:
+        stage = "gpu_check"
+        say("STAGE gpu_check (1 GPU)")
+        say("GPU: " + check_gpus(1).replace("\n", " | "))
+        stage = "image_check"
+        missing = [p for p in (WORKSPACE + "/halo", WORKSPACE + "/scripts/training/sft.py",
+                               WORKSPACE + "/scripts/after_training/merge_peft_adapters.py", WORKSPACE + "/halo_shop")
+                   if not os.path.exists(p)]
+        if missing:
+            raise Stop(stage, "the image lacks %s" % missing)
+        base = dict(os.environ)
+        stage = "cuda_probe"
+        ld_path = pick_library_path(base, with_vllm=False)
+        env = trainer_env(base, ld_path)
+
+        stage = "config"
+        cfg_path = "%s/%s" % (CONFIG_DIR, Path(spec["config"]).name)
+        cfg = read_yaml(cfg_path)
+        dataset, output_dir = cfg["dataset"][0], cfg["output_dir"]
+        if not dataset.endswith("demos-%d.jsonl" % spec["demos"]) or not dataset.startswith(VOLUME_MOUNT + "/"):
+            raise Stop(stage, "%s: dataset %r is not <%s/...>/demos-%d.jsonl" % (cfg_path, dataset, VOLUME_MOUNT,
+                                                                              spec["demos"]))
+        if cfg["model_name_or_path"] != MODEL:
+            raise Stop(stage, "%s: model_name_or_path must be %s" % (cfg_path, MODEL))
+        run_dir = Path(output_dir).parent
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        if Path(output_dir).exists() and any(Path(output_dir).iterdir()):
+            Path(output_dir).rename("%s.old-%s" % (output_dir, stamp))
+            say("moved the previous %s aside to %s.old-%s" % (output_dir, output_dir, stamp))
+        log_dir = run_dir / "logs" / run_id
+        log_dir.mkdir(parents=True, exist_ok=True)
+        steps = sft_expected_steps(cfg, spec["demos"])
+
+        stage = "demos"
+        say("STAGE demos")
+        say(run_checked(["python", "-m", "halo_shop", "demos", "--n", str(spec["demos"]), "--seed", str(spec["seed"]),
+                         "--out", dataset, "--table"], env, stage, "building the worked examples").strip())
+
+        stage = "model_download"
+        say("STAGE model_download (%s; skipped if cached)" % MODEL)
+        run_checked(["python", "-c", "from huggingface_hub import snapshot_download; "
+                     "print(snapshot_download(%r))" % MODEL], env, stage, "downloading the model", timeout=1800)
+        hf_cache.commit()
+
+        stage = "sft"
+        say("STAGE sft (GPU %s, %d optimizer steps expected)" % (TRAINER_GPU, steps))
+        trainer = Proc("sft", ["torchrun", "--standalone", "--nproc_per_node=1", "scripts/training/sft.py", cfg_path],
+                       env, WORKSPACE, log_dir / "sft.log")
+        procs.append(trainer)
+        deadline = hard_end - SFT_MERGE_MARGIN_SECONDS
+        while trainer.p.poll() is None:
+            if time.time() > deadline:
+                raise Stop(stage, "SFT was still running %d min before the hard limit; stopped it so the run can end "
+                                  "cleanly (no merge)" % (SFT_MERGE_MARGIN_SECONDS // 60))
+            time.sleep(5)
+        trainer.stop()
+        losses = SFT_LOSS.findall((log_dir / "sft.log").read_text(errors="replace"))
+        result["loss_first"], result["loss_last"] = (float(losses[0]), float(losses[-1])) if losses else (None, None)
+        if trainer.p.returncode != 0:
+            raise Stop(stage, "the SFT script exited with code %s. Last lines:\n%s"
+                       % (trainer.p.returncode, trainer.last(40)))
+        ckpts = sorted(Path(output_dir).glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[-1]))
+        adapter = next((c for c in reversed(ckpts) if (c / "adapter_model.safetensors").exists()), None)
+        result["adapter"] = str(adapter) if adapter else None
+        problems = []
+        if DONE_LINE not in trainer.matched:
+            problems.append("Halo never logged '%s'" % DONE_LINE)
+        if adapter is None:
+            problems.append("no checkpoint-*/adapter_model.safetensors under %s" % output_dir)
+        elif adapter.name != "checkpoint-%d" % steps:
+            problems.append("last adapter is %s, expected checkpoint-%d" % (adapter.name, steps))
+        if problems:
+            raise Stop(stage, "; ".join(problems))
+        outputs.commit()  # the adapter is safe on the volume even if the merge fails
+
+        stage = "merge"
+        say("STAGE merge (%s into %s)" % (adapter, MODEL))
+        merged = Path(WARM_MERGED_DIR)
+        if merged.exists():
+            # The marker goes first, so a half-replaced folder can never pass for a finished one.
+            (merged / WARM_MARKER).unlink(missing_ok=True)
+            outputs.commit()
+            try:
+                merged.rename("%s.old-%s" % (WARM_MERGED_DIR, stamp))
+                say("moved the previous merged model aside to %s.old-%s" % (WARM_MERGED_DIR, stamp))
+            except OSError as e:  # a volume that cannot rename folders: the old model is superseded, remove it
+                say("could not move the previous merged model aside (%r); removing it" % e)
+                shutil.rmtree(merged)
+        run_checked(["python", "scripts/after_training/merge_peft_adapters.py", "--adapter_dir", str(adapter),
+                     "--output_dir", str(merged)], env, stage, "merging the adapter",
+                    timeout=max(60, int(hard_end - time.time() - 90)))
+        if not (merged / "config.json").exists() or not list(merged.glob("*.safetensors")):
+            raise Stop(stage, "the merge wrote no config.json or *.safetensors to %s" % merged)
+        # Written LAST: pilot-warm starts only when this file exists.
+        (Path(WARM_MERGED_DIR) / WARM_MARKER).write_text(json.dumps({
+            "run_id": run_id, "base": MODEL, "adapter": str(adapter), "steps": steps, "demos": dataset,
+            "demos_seed": spec["seed"], "loss_first": result["loss_first"], "loss_last": result["loss_last"]},
+            indent=1))
+        why = warm_model_problem()
+        if why:
+            raise Stop(stage, why)
+        result.update({"merged": WARM_MERGED_DIR, "steps": steps, "verdict": "PASS"})
+        stage = "done"
+    except Stop as e:
+        result["reason"] = e.reason
+        say("STOPPED at stage %s: %s" % (e.stage, e.reason))
+        stage = e.stage
+    except Exception as e:  # a bug in this script, not a planned stop
+        result["reason"] = "%s: %s" % (type(e).__name__, e)
+        say("CRASHED at stage %s: %r" % (stage, e))
+    finally:
+        for p in reversed(procs):
+            p.stop()
+        elapsed = time.time() - t0
+        result.update({"stage": stage, "minutes": round(elapsed / 60, 1),
+                       "est_cost_usd": estimate_cost(elapsed, gpus=1)})
+        if run_dir is not None:
+            try:
+                (run_dir / ("result-%s.json" % run_id)).write_text(json.dumps(result, indent=1))
+            except Exception:
+                pass
+        try:
+            outputs.commit()
+        except Exception as e:
+            say("could not commit the outputs volume: %r" % e)
+        status[run_id] = "finished"
+        print("HALO-SHOP WARM-SFT: %s | run=%s | stage=%s | steps=%s | loss %s -> %s | adapter=%s | merged=%s | "
+              "%.1f min | est $%.2f (1 GPU)%s" % (
+                  result["verdict"], run_id, stage, result.get("steps"), result.get("loss_first"),
+                  result.get("loss_last"), result.get("adapter"), result.get("merged"), result["minutes"],
+                  result["est_cost_usd"],
+                  "" if result["verdict"] == "PASS" else " | reason: " + result.get("reason", "")[:300]),
+              flush=True)
+    return result
+
+
+def _function_for(config: str):
+    """(Modal function, GPU label, hard limit in seconds) for a run."""
+    spec = RUNS[config]
+    if spec.get("sft"):
+        return warm_sft, SFT_GPU, SFT_TIMEOUT_SECONDS
+    if spec.get("warm"):
+        return train_pilot_warm, GPU, PILOT_WARM_TIMEOUT_SECONDS
+    return train, GPU, TIMEOUT_SECONDS
+
+
+def _local_warm_check() -> None:
+    """Before asking Modal for GPUs: is warm-sft's marker on the volume? A listing error only warns (the container
+    checks again before using the GPUs)."""
+    rel = WARM_MERGED_DIR[len(VOLUME_MOUNT) + 1:]
+    try:
+        names = {Path(e.path).name for e in outputs.listdir(rel)}
+    except Exception as e:
+        if type(e).__name__ == "NotFoundError":
+            names = set()
+        else:
+            print("halo-shop: could not list %s on the %s volume (%s); the container will check." % (
+                rel, VOLUME_NAME, type(e).__name__))
+            return
+    if WARM_MARKER not in names:
+        raise SystemExit("halo-shop: STOPPED before starting anything on Modal: the warm-start model is missing "
+                         "(%s has no %s on the %s volume). Run `modal run modal_app.py --config warm-sft` first and "
+                         "wait for 'HALO-SHOP WARM-SFT: PASS'. Nothing was billed." % (rel, WARM_MARKER, VOLUME_NAME))
+
+
 # ---- The local command -----------------------------------------------------------------------------------------
 @app.local_entrypoint()
 def main(config: str = "smoke", gpu_wait_minutes: int = GPU_WAIT_MINUTES):
     if config not in RUNS:
         raise SystemExit("--config must be one of %s" % sorted(RUNS))
+    fn, gpu_label, limit_s = _function_for(config)
+    if RUNS[config].get("warm"):
+        _local_warm_check()
     run_id = "%s-%s" % (config, time.strftime("%Y%m%d-%H%M%S"))
     status = modal.Dict.from_name(STATUS_DICT_NAME, create_if_missing=True)
     status[run_id] = "queued"
     print("halo-shop: starting %s (%s) on %s, hard limit %d min. Ctrl-C stops it." % (
-        run_id, RUNS[config]["config"], GPU, TIMEOUT_SECONDS // 60))
-    call = train.spawn(config, run_id)
+        run_id, RUNS[config]["config"], gpu_label, limit_s // 60))
+    call = fn.spawn(config, run_id)
     waited_until = time.time() + gpu_wait_minutes * 60
     result = None
     while result is None:
@@ -529,10 +780,10 @@ def main(config: str = "smoke", gpu_wait_minutes: int = GPU_WAIT_MINUTES):
                 call.cancel()
                 raise SystemExit("halo-shop: STOPPED: Modal did not start a container with %s within %d minutes, "
                                  "so the run was cancelled before any GPU time was used. Try again later."
-                                 % (GPU, gpu_wait_minutes))
+                                 % (gpu_label, gpu_wait_minutes))
         except FunctionTimeoutError:
             raise SystemExit("halo-shop: Modal killed the container at the %d-minute hard limit."
-                             % (TIMEOUT_SECONDS // 60))
+                             % (limit_s // 60))
     print(json.dumps(result, indent=1))
     if not str(result.get("verdict", "")).startswith("PASS"):
         raise SystemExit(1)
