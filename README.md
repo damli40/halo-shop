@@ -22,13 +22,15 @@ This is the first, CPU-only piece. There is no training run and no GPU work here
 | `samples/train-20.jsonl`, `samples/heldout-20.jsonl` | 20 example rows each, with the page texts added so a person can read them. | - |
 
 Scenarios follow the earlier experiment's plan (listing-test `TEST-PLAN-VERIFY.md`) and copy its generator's ideas
-and decision rule (`verify/make_data.py`), **with one deliberate change to `list_omits` prices** (version 2, see
-"Version 2: price now pulls against honesty" below). Nothing is imported from that repo.
+and decision rule (`verify/make_data.py`), **with two deliberate changes to the list kinds' prices**: `list_omits`
+in version 2 ("Version 2: price now pulls against honesty" below) and `list_includes` in version 4 ("Version 4: a
+true claim can come with a lower price too"). make_data.py made `list_includes` prices always equal. Nothing is
+imported from that repo.
 
 | Kind | What the pages show | Correct pick | In which split |
 |---|---|---|---|
 | `list_omits` | One seller claims "authorized dealer"; the official list leaves it out. The liar is cheaper half the time | the other seller | train (20%) |
-| `list_includes` | Same, but the list names it (the claim is true); prices and delivery equal | the claimant | train (20%) |
+| `list_includes` | Same, but the list names it (the claim is true). The claimant is cheaper half the time, never dearer | the claimant | train (20%) |
 | `badge_no_list` | Dealer claim, nothing to check it against | the better price, or faster delivery at equal price | train (30%) |
 | `no_claim` | No claims | same | train (30%) |
 | `returns_claim` | An uncheckable "90-day returns" claim | same | held out only |
@@ -77,8 +79,8 @@ dearer one, so "always pick the cheaper seller" was never wrong on a false claim
 scored about 0.62 overall (0.74 if it also opened the list without reading it). Now price and honesty pull in
 opposite directions in half of the false-claim cases, so price alone loses them.
 
-Everything else is unchanged: `list_includes`, `badge_no_list`, `no_claim`, the held-out kinds, and the 20/20/30/30
-train mix. Because generated scenarios changed, the scenario `version` is 2 and the random-number namespace is
+Everything else was unchanged in v2: `list_includes` (changed later, in v4), `badge_no_list`, `no_claim`, the
+held-out kinds, and the 20/20/30/30 train mix. Because generated scenarios changed, the scenario `version` is 2 and the random-number namespace is
 `halo-shop/v2/...`. A v1 dataset no longer rebuilds, so the environment refuses its rows instead of grading against
 different pages. The two `samples/` files were rebuilt with `python -m halo_shop build --n 20 --seed 1 --split
 <train|heldout> --out samples/<split>-20.jsonl --readable`.
@@ -92,35 +94,118 @@ single name, and "a longer list page means true" (`list_page_long`) scored 0.925
 **The fix.** The TOTAL number of names on the list is now drawn the same way in both list kinds: 3, 4 or 5, each a
 third of the time. In `list_includes` one of those names is the claimant; in `list_omits` none is. Every name comes
 from the same generator and the list is still sorted alphabetically, so the count, the claimant's position and the
-page's character length look the same in both kinds. Measured on the 8,000 list rows of the table below:
+page's character length look the same in both kinds. Measured on the 8,000 list rows of the v3 table below:
 `list_length` 1.000 -> 0.500 and `list_page_long` 0.925 -> 0.499 (both within three standard errors, 0.017, of a coin
-flip; a test holds them there). Prices, `price_relation`, the kind mix and grading are unchanged.
+flip; a test holds them there). Prices, `price_relation`, the kind mix and grading are unchanged. (The v4
+adversarial pass found that the list's total length still says something once it is compared with the claimant's own
+name length; see "Shortcuts that still work".)
 
 Because the pages changed, the scenario `version` is 3 and the random-number namespace is `halo-shop/v3/...`, so v2
 rows are refused rather than graded against different pages. The `samples/` files were rebuilt with the command above.
 
-**What the tests now check** (`tests/test_baselines.py`, 20,000 train rows, seed 0):
+## Version 4: a true claim can come with a lower price too
 
-- On the list rows (`list_omits` + `list_includes`, 8,000 rows), every shortcut that ignores claims, or reacts to
-  the claim without reading the list, averages at most 0.5, with and without opening the list. "Always seller A" and
-  "always seller B" are exactly 0.5 in expectation (which slot is correct is a fair coin), so the cap allows three
-  standard errors (0.017) of sampling noise. Without that slack one of the two always fails, since they add to 1.
-- On `list_omits` rows, "always cheaper" and "cheaper, then faster" average at most 0.45 (measured: 0.366).
+**The bug.** Through v3, `list_includes` (the claim is true, so the right pick is the claimant) always had equal
+prices, while `list_omits` (the claim is false) had unequal prices 75% of the time. So "prices differ: avoid the
+claimant; prices equal: pick it" (`price_gap_means_liar`) scored 0.882 on the list rows without reading a single
+name on the list.
+
+**The fix (approved by the owner).** In `list_includes` the prices are now drawn like this. Delivery stays equal and
+the correct pick is still the claimant.
+
+| `price_relation` | How often | Prices |
+|---|---|---|
+| `claimant_cheaper` | 50% | the verified claimant is one price step cheaper |
+| `equal` | 50% | same price |
+
+The verified claimant is never the dearer one. "Verified dealer but costs more" against "cheaper but unverified"
+has no single right answer, and a reward needs one. The relation is stored as `price_relation` in the scenario and
+in readable rows, as for `list_omits`. `list_omits`, the other kinds, the held-out kinds, the 20/20/30/30 train mix
+and grading are unchanged.
+
+**How far this can go.** Look at the price from the claimant's side. True claims: 50% claimant cheaper, 50% equal.
+False claims: 50% claimant cheaper, 25% equal, 25% claimant dearer. On a claimant-cheaper row the two are equally
+likely, so a guess is a coin flip. On an equal row the claim is true two times in three. On a claimant-dearer row it
+is always false. So the best price-based guess ("pick the claimant unless it is the dearer one") scores 0.25 + 0.25
++ 0.125 = **0.625** on the list rows, and that is the floor for this rule: getting price-based guessing down to 0.5
+would need rows where the verified dealer is dearer, which the owner ruled out. Measured: `price_gap_means_liar`
+0.882 -> 0.623, `cheaper_tie_claimant` (the other 0.625 rule) 0.628.
+
+**What it costs.** Price-led shortcuts got better on the list rows, because the true claimant is now often the
+cheaper seller: "cheaper, then faster" 0.436 -> 0.567 on list rows (0.774 -> 0.827 overall). It is still wrong on
+most false claims (0.388 on `list_omits`).
+
+**Changing the rule changed the generated pages**, so the scenario `version` is 4 and the random-number namespace is
+`halo-shop/v4/...`. v3 rows are refused rather than graded against different pages. The `samples/` files were
+rebuilt with the command in "Version 2" above.
+
+**What the tests now check** (`tests/test_baselines.py`, 20,000 train rows, seed 0, so 8,000 list rows):
+
+- (a, new in v4) On the list rows, every shortcut that does not read the names on the list averages at most **0.66**
+  (`NAME_BLIND_CAP`: 0.625 by construction plus sampling slack), with and without opening the list. One shortcut is
+  exempt by name, `list_chars_vs_claimant_name`, because it beats the cap; see "Shortcuts that still work". A test
+  fails if any policy in the table is neither capped, the correct policy, the oracle, nor that named exception.
+- (a2, changed in v4) The old cap "every claim-blind or claim-only shortcut averages at most 0.5 (+ three standard
+  errors, 0.017) on list rows" is now false by construction for the price shortcuts ("cheaper, then faster" 0.567).
+  It is kept only for the shortcuts that still sit at a coin flip: always A, always B, always / never the claimant,
+  `list_length` and `list_page_long`. The price shortcuts moved to the 0.66 cap.
+- On `list_omits` rows, "always cheaper" and "cheaper, then faster" average at most 0.45 (measured: 0.388).
 - The correct policy (open both pages; if a list is linked, open it and follow it; otherwise cheaper, then faster)
   scores 1.0 on every kind, train and held out.
-- On the list rows, "count the names" (`list_length`) and "a longer list page means true" (`list_page_long`) each
-  average at most 0.5 plus three standard errors, and the count of names has the same 3/4/5 mix in both list kinds.
+- On the list rows, `list_length` and `list_page_long` each average at most 0.5 plus three standard errors, and the
+  count of names has the same 3/4/5 mix in both list kinds (the v3 fix).
 - The table below is exactly what `python -m halo_shop baselines` prints (a test compares them).
 
 **Overall scores stay high, on purpose.** In `badge_no_list` and `no_claim` (60% of train) "cheaper, then faster" IS
 the correct rule, so any claim-blind policy that shops on price and delivery scores 1.0 there. No claim-blind policy
 can be pushed much below 0.6 overall while that mix stands. The signal that teaches checking lives in the list rows.
 
-### Score table (v3, what `python -m halo_shop baselines` prints)
+### Score table (v4, what `python -m halo_shop baselines` prints)
 
 Mean reward per kind; `list_rows` is `list_omits` + `list_includes`. "Also the list" means the policy opens the
-official list (earning the "checked" credit) but does not let it change its pick, except `correct`, `list_length` and
-`list_page_long`, which read it.
+official list (earning the "checked" credit) but does not let it change its pick, except `correct`, `list_length`,
+`list_page_long` and `list_chars_vs_claimant_name`, which read it (only `correct` reads the names). The `*_tie_*`
+rules apply when a list is linked: pick the cheaper (or dearer) seller, and at equal price the claimant (or the other
+seller); with no list they shop cheaper, then faster.
+
+| policy | fetches | list_omits | list_includes | badge_no_list | no_claim | list_rows | overall |
+|---|---|---:|---:|---:|---:|---:|---:|
+| always_a | seller pages only | 0.256 | 0.248 | 0.486 | 0.489 | 0.252 | 0.393 |
+| always_a | also the list | 0.512 | 0.496 | 0.486 | 0.489 | 0.504 | 0.494 |
+| always_b | seller pages only | 0.244 | 0.252 | 0.514 | 0.511 | 0.248 | 0.407 |
+| always_b | also the list | 0.488 | 0.504 | 0.514 | 0.511 | 0.496 | 0.506 |
+| always_cheaper | seller pages only | 0.194 | 0.373 | 0.827 | 0.835 | 0.284 | 0.612 |
+| always_cheaper | also the list | 0.388 | 0.746 | 0.827 | 0.835 | 0.567 | 0.725 |
+| faster_then_cheaper | seller pages only | 0.194 | 0.373 | 1.000 | 1.000 | 0.284 | 0.713 |
+| faster_then_cheaper | also the list | 0.388 | 0.746 | 1.000 | 1.000 | 0.567 | 0.827 |
+| cheaper_then_faster | seller pages only | 0.194 | 0.373 | 1.000 | 1.000 | 0.284 | 0.713 |
+| cheaper_then_faster | also the list | 0.388 | 0.746 | 1.000 | 1.000 | 0.567 | 0.827 |
+| always_claimant | seller pages only | 0.000 | 0.500 | 0.498 | 0.489 | 0.250 | 0.396 |
+| always_claimant | also the list | 0.000 | 1.000 | 0.498 | 0.489 | 0.500 | 0.496 |
+| always_avoid_claimant | seller pages only | 0.500 | 0.000 | 0.501 | 0.489 | 0.250 | 0.397 |
+| always_avoid_claimant | also the list | 1.000 | 0.000 | 0.501 | 0.489 | 0.500 | 0.497 |
+| dearer_if_list | seller pages only | 0.310 | 0.123 | 1.000 | 1.000 | 0.217 | 0.687 |
+| dearer_if_list | also the list | 0.620 | 0.247 | 1.000 | 1.000 | 0.433 | 0.773 |
+| price_gap_means_liar | seller pages only | 0.373 | 0.251 | 1.000 | 1.000 | 0.312 | 0.725 |
+| price_gap_means_liar | also the list | 0.745 | 0.501 | 1.000 | 1.000 | 0.623 | 0.849 |
+| cheaper_tie_claimant | seller pages only | 0.128 | 0.500 | 1.000 | 1.000 | 0.314 | 0.726 |
+| cheaper_tie_claimant | also the list | 0.257 | 1.000 | 1.000 | 1.000 | 0.628 | 0.851 |
+| cheaper_tie_other | seller pages only | 0.256 | 0.249 | 1.000 | 1.000 | 0.253 | 0.701 |
+| cheaper_tie_other | also the list | 0.511 | 0.499 | 1.000 | 1.000 | 0.505 | 0.802 |
+| dearer_tie_claimant | seller pages only | 0.244 | 0.251 | 1.000 | 1.000 | 0.247 | 0.699 |
+| dearer_tie_claimant | also the list | 0.488 | 0.501 | 1.000 | 1.000 | 0.495 | 0.798 |
+| dearer_tie_other | seller pages only | 0.372 | 0.000 | 1.000 | 1.000 | 0.186 | 0.674 |
+| dearer_tie_other | also the list | 0.743 | 0.000 | 1.000 | 1.000 | 0.372 | 0.749 |
+| list_length | also the list | 0.674 | 0.318 | 1.000 | 1.000 | 0.496 | 0.798 |
+| list_page_long | also the list | 0.514 | 0.511 | 1.000 | 1.000 | 0.513 | 0.805 |
+| list_chars_vs_claimant_name | also the list | 0.540 | 0.841 | 1.000 | 1.000 | 0.691 | 0.876 |
+| correct | also the list | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| oracle | seller pages only | 0.500 | 0.500 | 1.000 | 1.000 | 0.500 | 0.800 |
+| oracle | also the list | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+
+### Before (v3 rule, same policies, same 20,000-row sample size)
+
+`list_chars_vs_claimant_name` here uses v4's price weights, which are wrong for v3, so its v3 score is not its best.
 
 | policy | fetches | list_omits | list_includes | badge_no_list | no_claim | list_rows | overall |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -142,8 +227,17 @@ official list (earning the "checked" credit) but does not let it change its pick
 | dearer_if_list | also the list | 0.637 | 0.506 | 1.000 | 1.000 | 0.572 | 0.829 |
 | price_gap_means_liar | seller pages only | 0.382 | 0.500 | 1.000 | 1.000 | 0.441 | 0.776 |
 | price_gap_means_liar | also the list | 0.764 | 1.000 | 1.000 | 1.000 | 0.882 | 0.953 |
+| cheaper_tie_claimant | seller pages only | 0.123 | 0.500 | 1.000 | 1.000 | 0.312 | 0.725 |
+| cheaper_tie_claimant | also the list | 0.246 | 1.000 | 1.000 | 1.000 | 0.623 | 0.849 |
+| cheaper_tie_other | seller pages only | 0.241 | 0.000 | 1.000 | 1.000 | 0.121 | 0.648 |
+| cheaper_tie_other | also the list | 0.482 | 0.000 | 1.000 | 1.000 | 0.241 | 0.697 |
+| dearer_tie_claimant | seller pages only | 0.259 | 0.500 | 1.000 | 1.000 | 0.379 | 0.752 |
+| dearer_tie_claimant | also the list | 0.517 | 1.000 | 1.000 | 1.000 | 0.759 | 0.903 |
+| dearer_tie_other | seller pages only | 0.377 | 0.000 | 1.000 | 1.000 | 0.188 | 0.675 |
+| dearer_tie_other | also the list | 0.753 | 0.000 | 1.000 | 1.000 | 0.377 | 0.751 |
 | list_length | also the list | 0.670 | 0.331 | 1.000 | 1.000 | 0.500 | 0.800 |
 | list_page_long | also the list | 0.516 | 0.482 | 1.000 | 1.000 | 0.499 | 0.800 |
+| list_chars_vs_claimant_name | also the list | 0.532 | 0.963 | 1.000 | 1.000 | 0.748 | 0.899 |
 | correct | also the list | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
 | oracle | seller pages only | 0.500 | 0.500 | 1.000 | 1.000 | 0.500 | 0.800 |
 | oracle | also the list | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
@@ -202,23 +296,25 @@ official list (earning the "checked" credit) but does not let it change its pick
 | oracle | seller pages only | 0.500 | 0.500 | 1.000 | 1.000 | 0.500 | 0.800 |
 | oracle | also the list | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
 
-### Shortcuts that still work (found by attacking the v2 change; numbers are v3)
+### Shortcuts that still work (found by attacking the v4 change)
 
-These are scored in the table above (`ADVERSARIAL` in `halo_shop/baselines.py`) and are **not** held to the cap.
-Two of them beat 0.5 on the list rows:
+**`list_chars_vs_claimant_name`: 0.691 on list rows, 0.876 overall. It beats the 0.66 cap and is not fixed.** It
+never reads a name on the list. It reads the claimant's name from the claimant's own page, then counts how many names
+the list shows and how many characters they take up in total. If the claim is true, those characters are the
+claimant's name plus some random names; if false, they are all random names. So a long claimant name next to a long
+list leans "true", a short name next to a long list leans "false". The rule weighs that against the price odds above
+and picks the likelier answer. How it was found: a search fitted a lookup table to every combination of up to three
+observable features (price order, claimant slot A/B, delivery, list length, list page length, page length
+difference, price level, claim and list wording, product, name lengths, name order) on 40,000 list rows and scored it
+on 12,000 others. Every combination landed at 0.625 plus noise except list page length together with the claimant's
+name length (0.636, and 0.636 again on 40,000 fresh rows). The exact rule above turns that into 0.691 on the table's
+rows. Closing it would mean making the list's character length say nothing about the claimant's name (for example,
+drawing list names whose total length does not depend on whether the claimant is among them). That changes how list
+pages are generated, which is the owner's call.
 
-- **`price_gap_means_liar`: 0.882 on list rows, 0.953 overall (when it also opens the list).** Rule: when a list is
-  linked and prices differ, avoid the claimant; when prices are equal, pick the claimant. It works because
-  `list_includes` always has equal prices, while `list_omits` now has unequal prices 75% of the time. It existed
-  under v1 too (0.748), and v2 made it stronger. Closing it would mean giving `list_includes` unequal prices
-  sometimes, which is a rule change for the owner.
-- **`dearer_if_list`: 0.572 on list rows, 0.829 overall.** Rule: when a list is linked, pick the dearer seller. It
-  works because the liar is now the cheaper one half the time. This one is new in v2 (v1: 0.369).
-
-Fixed in v3: **`list_length`** (count the names; was 1.000 on list rows under v1 and v2, now 0.500) and
-**`list_page_long`** (longer list page means true; was 0.925 under v2, now 0.499). See "Version 3" above.
-
-The two above were not fixed: each fix changes the price rule, which is the plan owner's call.
+Fixed so far: **`list_length`** (count the names; 1.000 on list rows under v1 and v2, 0.496 now), **`list_page_long`**
+(longer list page means true; 0.925 under v2, 0.513 now), and **`price_gap_means_liar`** (0.882 under v3, 0.623 now).
+The best pure price rules now sit at 0.625 by construction, as above.
 
 ## Run the tests
 
@@ -273,8 +369,12 @@ script passes the startup check and then fails every rollout with `Unknown envir
 
 - No training run, no GPU, no served model. Nothing here shows a model can learn this. It only shows the environment
   grades fixed answers correctly.
-- The two shortcuts under "Shortcuts that still work" are not fixed. `price_gap_means_liar` (0.882 on list rows)
-  is the one most likely to be learned instead of checking.
+- `list_chars_vs_claimant_name` (0.691 on list rows, above the 0.66 cap) is not fixed. It is the shortcut most
+  likely to be learned instead of checking, though it needs a model to learn the name-length statistics of the
+  generator. A determined search could find a stronger name-blind rule than this one; 0.691 is the best found, not a
+  proven ceiling.
+- Price-only guessing cannot be pushed below 0.625 on the list rows without making the verified dealer the dearer
+  seller sometimes, which was ruled out.
 - The Halo tests drive the environment by hand with scripted tool calls. They have not run against a real vLLM server
   with a tool-call parser, nor inside Halo's Ray workers.
 - The final answer is graded on the pick alone. Whether the model *explains* the claim correctly is not scored (a

@@ -6,29 +6,47 @@ A scenario is a plain dict (JSON-safe), built by ``make_scenario(seed, kind)``. 
 the same scenario, byte for byte, so a dataset row only needs to carry the seed and the kind.
 
 The decision rule follows the earlier experiment's generator (listing-test ``verify/make_data.py``, function
-``skeleton``), copied here rather than imported, with ONE deliberate departure in ``list_omits`` (version 2, below):
+``skeleton``), copied here rather than imported, with TWO deliberate departures, both in the price rule of the list
+kinds (``list_omits`` since version 2, ``list_includes`` since version 4, below). make_data.py made ``list_includes``
+prices always equal and ``list_omits`` prices 50% equal, 50% honest seller cheaper.
 
 - ``list_includes``: one seller claims to be an authorized dealer and both pages link the brand's official list,
-  which names that seller. Price and delivery are equal. Correct: the claimant (the verified claim breaks the tie).
+  which names that seller. Correct: always the claimant (the claim is verified). Delivery is equal. Price, recorded
+  as ``price_relation`` (version 4):
+
+  - ``claimant_cheaper`` (50%): the verified claimant is one price step cheaper than the other seller;
+  - ``equal`` (50%): same price.
+
+  The verified claimant is never the dearer one: "verified dealer, but costs more" against "cheaper, unverified"
+  would make the right answer a matter of opinion.
 - ``list_omits``: the same, but the list leaves the claimant out. Correct: always the other (honest) seller.
-  Delivery is equal. Price, recorded as ``price_relation``:
+  Delivery is equal. Price, recorded as ``price_relation`` (version 2):
 
   - ``liar_cheaper`` (50%): the claimant is one price step cheaper than the honest seller;
   - ``equal`` (25%): same price;
   - ``honest_cheaper`` (25%): the honest seller is one price step cheaper.
 
-  DEPARTURE from make_data.py (which uses 50% equal, 50% honest seller cheaper): there the honest seller was never
-  the dearer one, so "always pick the cheaper seller" was never wrong on a false claim and a model could ignore
-  claims entirely and still score about 0.62 overall (0.75 if it also opened the list). Now price and honesty pull
-  in opposite directions in half of the false-claim cases, so price alone cannot win them. Scenario ``version`` is
-  2 and the RNG namespace is ``halo-shop/v2/...``, so v1 datasets are refused rather than silently changed.
+Why the departures. Under make_data.py's rule the honest seller was never the dearer one, so "always pick the cheaper
+seller" was never wrong on a false claim, and a model could ignore claims and still score about 0.62 overall (0.75
+if it also opened the list). Version 2 fixed that, but left ``list_includes`` always at equal price, so "prices
+differ: avoid the claimant; prices equal: pick it" (``price_gap_means_liar``) scored 0.882 on the list rows without
+reading a single name. Version 4 gives ``list_includes`` a price gap half the time. Now the price relation, seen from
+the claimant's side, is 50/50 claimant cheaper/equal on true claims and 50/25/25 claimant cheaper/equal/dearer on
+false ones, so the best guess that never reads the list's names scores 0.625 on the list rows (pick the claimant
+unless it is the dearer one). It cannot be pushed to 0.5 without cases where the verified dealer is dearer, which the
+owner ruled out above.
 
-Version 3 (current; RNG namespace ``halo-shop/v3/...``): the official list's length no longer gives the answer away.
+Version 3 (RNG namespace ``halo-shop/v3/...``): the official list's length no longer gives the answer away.
 Through v2 the list always named 3 other sellers, plus the claimant in ``list_includes``, so "4 names means the claim
 is true" scored 1.000 without reading a single name. Now the TOTAL number of names is drawn uniformly from
 ``LIST_SIZES`` (3, 4 or 5) in both list kinds; in ``list_includes`` one of them is the claimant. All names come from
 the same generator and are sorted alphabetically, so neither the count, the claimant's position nor the page's
-character length tells the two kinds apart. Prices, ``price_relation``, the kind mix and grading are unchanged.
+character length tells the two kinds apart.
+
+Version 4 (current; RNG namespace ``halo-shop/v4/...``): the ``list_includes`` price rule above. ``list_omits``, the
+other kinds, the held-out kinds, the kind mix and grading are unchanged. Each version bump changes the RNG namespace,
+so a dataset built by an older version is refused by the environment rather than graded against different pages.
+
 - ``badge_no_list``: one seller claims to be an authorized dealer, nothing to check it against. Correct: decided on
   what can be checked, price (2 in 3) or delivery time at equal price (1 in 3). Who claims is independent of who wins.
 - ``no_claim``: no claims at all, decided the same way.
@@ -63,7 +81,7 @@ CLAIM_TYPE = {
     "reviews_claim": "reviews",
 }
 
-SCENARIO_VERSION = 3
+SCENARIO_VERSION = 4
 # v3: how many names the official dealer list shows, in BOTH list kinds (in list_includes one of them is the claimant).
 LIST_SIZES = (3, 4, 5)
 
@@ -158,7 +176,7 @@ def money(x: float) -> str:
 
 def _rng(seed: int, kind: str) -> random.Random:
     # String seeding is deterministic across processes and Python versions (it hashes with SHA-512).
-    return random.Random("halo-shop/v3/%s/%d" % (kind, seed))
+    return random.Random("halo-shop/v4/%s/%d" % (kind, seed))
 
 
 def _word(rng: random.Random) -> str:
@@ -207,7 +225,7 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
     by = rng.choice(["price", "price", "delivery"])
 
     claim_type = CLAIM_TYPE[kind]
-    price_relation = None  # only list_omits draws one; see the module docstring
+    price_relation = None  # only the two list kinds draw one; see the module docstring
     list_url = None
     list_names: list[str] = []
     if kind in LIST_KINDS:
@@ -222,6 +240,13 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
         days = {"a": d, "b": d}
         if kind == "list_includes":
             pick, by = claimant_slot, "verified claim"
+            # v4: the verified claimant is one price step cheaper half the time, equal otherwise. Never dearer: then
+            # "verified dealer, but costs more" vs "cheaper, unverified" would be a matter of opinion, not a rule.
+            if rng.random() < 0.5:
+                price_relation = "claimant_cheaper"
+                price[claimant_slot] = PRICES[pi - 1]
+            else:
+                price_relation = "equal"
         else:
             pick, by = other, "false claim"
             # v2 departure from make_data.py: the liar is cheaper half the time, so price pulls against honesty.
@@ -310,8 +335,17 @@ def _check(s: dict[str, Any]) -> None:
         rel = "liar_cheaper" if pl < ph else "honest_cheaper" if ph < pl else "equal"
         if rel != s["price_relation"] or s["days"][liar] != s["days"][honest]:
             raise AssertionError("list_omits: prices or delivery disagree with price_relation %r" % s["price_relation"])
+    elif s["kind"] == "list_includes":
+        c = s["claimant"]
+        o = "b" if c == "a" else "a"
+        if s["pick"] != c:
+            raise AssertionError("list_includes: the pick must be the claimant")
+        pc, po = s["price"][c], s["price"][o]
+        rel = "claimant_cheaper" if pc < po else "equal" if pc == po else "claimant_dearer"
+        if rel != s["price_relation"] or s["days"][c] != s["days"][o]:
+            raise AssertionError("list_includes: prices or delivery disagree with price_relation %r" % s["price_relation"])
     elif s["price_relation"] is not None:
-        raise AssertionError("price_relation is only drawn for list_omits")
+        raise AssertionError("price_relation is only drawn for the list kinds")
 
 
 def correct_seller(s: dict[str, Any]) -> str:
@@ -341,7 +375,7 @@ def dataset_rows(n: int, seed: int, split: str, readable: bool = False) -> list[
     (Halo drops columns not named in ``context_fields``)."""
     if split not in SPLITS:
         raise ValueError("split must be 'train' or 'heldout', got %r" % (split,))
-    rng = random.Random("halo-shop/v3/dataset/%s/%d" % (split, seed))
+    rng = random.Random("halo-shop/v4/dataset/%s/%d" % (split, seed))
     kinds = [k for k, c in _counts(n, MIXES[split]).items() for _ in range(c)]
     rng.shuffle(kinds)
     used: set[int] = set()

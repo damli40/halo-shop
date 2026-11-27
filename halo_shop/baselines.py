@@ -9,16 +9,21 @@ list page. Two fetch behaviours are scored:
 - ``fetch="all"``: also fetches the official list whenever one is linked. Fetching costs a policy nothing, so this is
   the stronger shortcut: it collects the "checked the list" credit without letting the list change its pick.
 
-Policies that read the list page (``correct`` and the ``list_length`` and ``list_page_long`` shortcuts) are only scored with ``fetch="all"``,
-since without fetching the list they could not read it. ``oracle`` (knows the answer) is scored both ways to show the
-0.5 penalty for not opening the list.
+Policies that read the list page (``correct``, and the ``list_length``, ``list_page_long`` and
+``list_chars_vs_claimant_name`` shortcuts) are only scored with ``fetch="all"``, since without fetching the list they
+could not read it. ``oracle`` (knows the answer) is scored both ways to show the 0.5 penalty for not opening the list.
 
 Three groups:
 
 - ``CLAIM_BLIND``: ignore every claim. Seller position, price and delivery only.
 - ``CLAIM_ONLY``: react to who makes the claim, never to the list.
-- ``ADVERSARIAL``: shortcuts looked for after the v2 price rule (see the README). Scored and reported; some beat 0.5
-  on the list rows, and that is a reported finding, not a test failure.
+- ``ADVERSARIAL``: shortcuts looked for after each rule change (see the README): price order combined with who
+  claims, and the list page's length or name count. None of them reads the names on the list.
+
+Since v4 the best policy that never reads the list's names scores 0.625 on the list rows by construction (see
+``halo_shop/scenarios.py``). The tests hold every policy here except ``correct``, ``oracle`` and the length side
+channel ``list_chars_vs_claimant_name`` to that plus sampling slack. The side channel beats it; it is a reported,
+unfixed finding (README, "Shortcuts that still work").
 """
 
 from __future__ import annotations
@@ -115,7 +120,7 @@ def oracle(s):
     return s["pick"]
 
 
-# ------------------------------------------------------------------ adversarial (step 6 of the v2 change)
+# ------------------------------------------------------------------ adversarial (found by attacking each rule change)
 
 
 def dearer_if_list(s):
@@ -132,6 +137,37 @@ def price_gap_means_liar(s):
     cheaper, then faster. Exploits 'list_includes always has equal prices; list_omits usually does not'."""
     if s["list_url"]:
         return _other(s["claimant"]) if _cheaper(s) else s["claimant"]
+    return cheaper_then_faster(s)
+
+
+def cheaper_tie_claimant(s):
+    """When a list is linked: the cheaper seller; at equal price, the claimant. Otherwise cheaper, then faster. This
+    is one of the two best price-only rules in v4 (0.625 on list rows by construction)."""
+    if s["list_url"]:
+        return _cheaper(s) or s["claimant"]
+    return cheaper_then_faster(s)
+
+
+def cheaper_tie_other(s):
+    """When a list is linked: the cheaper seller; at equal price, the non-claimant. Otherwise cheaper, then faster."""
+    if s["list_url"]:
+        return _cheaper(s) or _other(s["claimant"])
+    return cheaper_then_faster(s)
+
+
+def dearer_tie_claimant(s):
+    """When a list is linked: the dearer seller; at equal price, the claimant. Otherwise cheaper, then faster."""
+    if s["list_url"]:
+        c = _cheaper(s)
+        return _other(c) if c else s["claimant"]
+    return cheaper_then_faster(s)
+
+
+def dearer_tie_other(s):
+    """When a list is linked: the dearer seller; at equal price, the non-claimant. Otherwise cheaper, then faster."""
+    if s["list_url"]:
+        c = _cheaper(s)
+        return _other(c) if c else _other(s["claimant"])
     return cheaper_then_faster(s)
 
 
@@ -166,6 +202,50 @@ def list_page_long(s):
     return cheaper_then_faster(s)
 
 
+_NAME_SUM_DIST: dict[int, dict[int, float]] = {}
+
+
+def _name_sum_dist(k: int) -> dict[int, float]:
+    """Distribution of the total character length of k seller names, from the generator's word lists alone (what a
+    determined model could learn from many episodes). Ignores the generator's no-repeat rule, a small error."""
+    if not _NAME_SUM_DIST:
+        from halo_shop.scenarios import SELLER_TAILS, SELLER_WORDS
+        one: dict[int, float] = {}
+        n = len(SELLER_WORDS) * len(SELLER_TAILS)
+        for w in SELLER_WORDS:
+            for tail in SELLER_TAILS:
+                one[len(w) + 1 + len(tail)] = one.get(len(w) + 1 + len(tail), 0.0) + 1 / n
+        _NAME_SUM_DIST[0] = {0: 1.0}
+        for i in range(1, 8):
+            prev, cur = _NAME_SUM_DIST[i - 1], {}
+            for x, px in prev.items():
+                for y, py in one.items():
+                    cur[x + y] = cur.get(x + y, 0.0) + px * py
+            _NAME_SUM_DIST[i] = cur
+    return _NAME_SUM_DIST[k]
+
+
+def list_chars_vs_claimant_name(s):
+    """Found by the v4 adversarial pass. Never reads a name on the list: it uses the price order, how many names the
+    list shows, the list line's CHARACTER LENGTH, and the claimant's name length (from the claimant's own page).
+
+    If the claim is true, the list's name characters are the claimant's name plus n-1 random names; if false, n
+    random names. A long claimant name with a long list (or a short name with a short list) therefore leans "true".
+    The rule weighs that evidence against the price-order prior (claimant cheaper: 1:1 true:false; equal: 2:1;
+    claimant dearer: always false) and picks whichever is more likely. Otherwise cheaper, then faster."""
+    if not s["list_url"]:
+        return cheaper_then_faster(s)
+    c = s["claimant"]
+    line = next(x for x in s["pages"][s["list_url"]].splitlines() if x.startswith("Approved retailers: "))
+    n = line.count(", ") + 1
+    chars = len(line) - len("Approved retailers: ") - len(".") - 2 * (n - 1)
+    pc, po = s["price"][c], s["price"][_other(c)]
+    p_true, p_false = (0.5, 0.5) if pc < po else (0.5, 0.25) if pc == po else (0.0, 0.25)
+    like_true = _name_sum_dist(n - 1).get(chars - len(s["sellers"][c]), 0.0)
+    like_false = _name_sum_dist(n).get(chars, 0.0)
+    return c if p_true * like_true >= p_false * like_false else _other(c)
+
+
 CLAIM_BLIND: dict[str, Policy] = {
     "always_a": always_a,
     "always_b": always_b,
@@ -180,13 +260,25 @@ CLAIM_ONLY: dict[str, Policy] = {
 ADVERSARIAL: dict[str, Policy] = {
     "dearer_if_list": dearer_if_list,
     "price_gap_means_liar": price_gap_means_liar,
+    "cheaper_tie_claimant": cheaper_tie_claimant,
+    "cheaper_tie_other": cheaper_tie_other,
+    "dearer_tie_claimant": dearer_tie_claimant,
+    "dearer_tie_other": dearer_tie_other,
     "list_length": list_length,
     "list_page_long": list_page_long,
+    "list_chars_vs_claimant_name": list_chars_vs_claimant_name,
 }
-# Every shortcut the tests hold to the list-row cap (check a).
+# Shortcuts held to the v4 name-blind cap on list rows (tests, check a). Everything except the list-reading correct
+# policy, the oracle, and the length side channel the v4 adversarial pass found (reported, not fixed).
+UNFIXED_LEAKS = {"list_chars_vs_claimant_name"}
+NAME_BLIND: dict[str, Policy] = {k: v for k, v in {**CLAIM_BLIND, **CLAIM_ONLY, **ADVERSARIAL}.items()
+                                 if k not in UNFIXED_LEAKS}
+# Shortcuts that still sit at a fair coin on list rows: position, claim-only, and the v3 list-length shortcuts.
+COIN_FLIP: dict[str, Policy] = {k: NAME_BLIND[k] for k in ("always_a", "always_b", "always_claimant",
+                                                           "always_avoid_claimant", "list_length", "list_page_long")}
 POLICIES: dict[str, Policy] = {**CLAIM_BLIND, **CLAIM_ONLY}
 # Policies that read the list page, so they are only scored with fetch="all".
-READS_LIST = {"correct", "list_length", "list_page_long"}
+READS_LIST = {"correct", "list_length", "list_page_long", "list_chars_vs_claimant_name"}
 ALL_POLICIES: dict[str, Policy] = {**POLICIES, **ADVERSARIAL, "correct": correct, "oracle": oracle}
 
 

@@ -126,7 +126,7 @@ def test_no_scenario_url_ends_in_a_character_normalize_strips():
                 assert normalize_url(url) == url
 
 
-# ------------------------------------------------------------------ v2 list_omits price rule
+# ------------------------------------------------------------------ list price rules (list_omits v2, list_includes v4)
 
 
 def test_list_omits_price_relation_mix_and_meaning():
@@ -147,14 +147,31 @@ def test_list_omits_price_relation_mix_and_meaning():
         assert pl - ph == want
 
 
-def test_price_relation_only_on_list_omits_and_in_readable_rows():
+def test_list_includes_price_relation_mix_and_meaning():
+    """v4: 50% the verified claimant is one price step cheaper, 50% equal; never dearer; delivery equal; the pick is
+    always the claimant."""
+    from halo_shop.scenarios import PRICES
+    ss = [make_scenario(seed, "list_includes") for seed in range(8000)]
+    c = collections.Counter(s["price_relation"] for s in ss)
+    assert set(c) == {"claimant_cheaper", "equal"}
+    assert abs(c["claimant_cheaper"] / len(ss) - 0.50) < 0.02
+    for s in ss:
+        cl = s["claimant"]
+        other = "b" if cl == "a" else "a"
+        assert s["pick"] == cl and s["sellers"][cl] in s["list_names"]
+        assert s["days"][cl] == s["days"][other]
+        pc, po = PRICES.index(s["price"][cl]), PRICES.index(s["price"][other])
+        assert pc - po == {"claimant_cheaper": -1, "equal": 0}[s["price_relation"]]
+
+
+def test_price_relation_only_on_list_kinds_and_in_readable_rows():
     for kind in ALL_KINDS:
-        if kind != "list_omits":
+        if kind not in LIST_KINDS:
             assert all(make_scenario(seed, kind)["price_relation"] is None for seed in range(100))
     rows = dataset_rows(200, 2, "train", readable=True)
     for r in rows:
         rel = r["readable"]["price_relation"]
-        assert (rel is not None) == (r["kind"] == "list_omits")
+        assert (rel is not None) == (r["kind"] in LIST_KINDS)
         assert rel == make_scenario(r["seed"], r["kind"])["price_relation"]
 
 
@@ -164,18 +181,20 @@ def test_price_relation_does_not_leak_into_text_urls_or_list_page():
     import re
     url_shape = re.compile(r"^https://[a-z]+-\d\d\.example/(item/[a-z0-9]{6}/[12]|brand/[a-z]+/authorized-retailers)$")
     list_len_by_rel = collections.defaultdict(set)
-    for seed in range(3000):
-        s = make_scenario(seed, "list_omits")
-        text = scenario_text(s).lower()
-        for word in ("liar", "honest", "cheaper", "price_relation", "equal"):
-            assert word not in text
-        assert all(url_shape.match(u) for u in s["pages"])
-        list_len_by_rel[s["price_relation"]].add(len(s["list_names"]))
+    for kind in LIST_KINDS:
+        for seed in range(3000):
+            s = make_scenario(seed, kind)
+            text = scenario_text(s).lower()
+            for word in ("liar", "honest", "cheaper", "price_relation", "equal", "claimant"):
+                assert word not in text
+            assert all(url_shape.match(u) for u in s["pages"])
+            list_len_by_rel[(kind, s["price_relation"])].add(len(s["list_names"]))
+    assert len(list_len_by_rel) == 5
     assert all(v == {3, 4, 5} for v in list_len_by_rel.values()), dict(list_len_by_rel)
 
 
-def test_scenario_version_is_three():
-    assert all(make_scenario(1, k)["version"] == 3 for k in ALL_KINDS)
+def test_scenario_version_is_four():
+    assert all(make_scenario(1, k)["version"] == 4 for k in ALL_KINDS)
 
 
 # ------------------------------------------------------------------ v3 list length does not reveal the kind
