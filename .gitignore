@@ -1,0 +1,13 @@
+# Halo source checkout (read-only reference, not part of this repo)
+vendor/
+# virtual environments
+.venv/
+.venv-*/
+venv/
+# generated datasets (samples/ is committed on purpose)
+data/
+*.parquet
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/

@@ -1,0 +1,16 @@
+[project]
+name = "halo-shop"
+version = "0.1.0"
+description = "A reinforcement-learning environment for Halo: a shopping assistant rewarded for checking sellers' claims."
+readme = "README.md"
+# Halo's own pyproject requires 3.12. The pure core (scenarios, grading, baselines) needs only the standard library.
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-p no:cacheprovider"
