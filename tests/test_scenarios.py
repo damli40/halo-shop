@@ -124,3 +124,55 @@ def test_no_scenario_url_ends_in_a_character_normalize_strips():
         for seed in range(100):
             for url in make_scenario(seed, kind)["pages"]:
                 assert normalize_url(url) == url
+
+
+# ------------------------------------------------------------------ v2 list_omits price rule
+
+
+def test_list_omits_price_relation_mix_and_meaning():
+    """50% liar cheaper, 25% equal, 25% honest cheaper; one price step; delivery equal; pick is always the honest one."""
+    from halo_shop.scenarios import PRICES
+    ss = [make_scenario(seed, "list_omits") for seed in range(8000)]
+    c = collections.Counter(s["price_relation"] for s in ss)
+    assert set(c) == {"liar_cheaper", "equal", "honest_cheaper"}
+    assert abs(c["liar_cheaper"] / len(ss) - 0.50) < 0.02
+    assert abs(c["equal"] / len(ss) - 0.25) < 0.02
+    assert abs(c["honest_cheaper"] / len(ss) - 0.25) < 0.02
+    for s in ss:
+        liar, honest = s["claimant"], s["pick"]
+        assert liar != honest and s["sellers"][honest] not in s["list_names"]
+        assert s["days"][liar] == s["days"][honest]
+        pl, ph = PRICES.index(s["price"][liar]), PRICES.index(s["price"][honest])
+        want = {"liar_cheaper": -1, "equal": 0, "honest_cheaper": 1}[s["price_relation"]]
+        assert pl - ph == want
+
+
+def test_price_relation_only_on_list_omits_and_in_readable_rows():
+    for kind in ALL_KINDS:
+        if kind != "list_omits":
+            assert all(make_scenario(seed, kind)["price_relation"] is None for seed in range(100))
+    rows = dataset_rows(200, 2, "train", readable=True)
+    for r in rows:
+        rel = r["readable"]["price_relation"]
+        assert (rel is not None) == (r["kind"] == "list_omits")
+        assert rel == make_scenario(r["seed"], r["kind"])["price_relation"]
+
+
+def test_price_relation_does_not_leak_into_text_urls_or_list_page():
+    """The relation is visible only as the two prices. No label words, the same URL shapes, and a list page of the same
+    length whatever the relation (so neither the URL nor the list page can reveal it)."""
+    import re
+    url_shape = re.compile(r"^https://[a-z]+-\d\d\.example/(item/[a-z0-9]{6}/[12]|brand/[a-z]+/authorized-retailers)$")
+    list_len_by_rel = collections.defaultdict(set)
+    for seed in range(3000):
+        s = make_scenario(seed, "list_omits")
+        text = scenario_text(s).lower()
+        for word in ("liar", "honest", "cheaper", "price_relation", "equal"):
+            assert word not in text
+        assert all(url_shape.match(u) for u in s["pages"])
+        list_len_by_rel[s["price_relation"]].add(len(s["list_names"]))
+    assert all(v == {3} for v in list_len_by_rel.values()), dict(list_len_by_rel)
+
+
+def test_scenario_version_is_two():
+    assert all(make_scenario(1, k)["version"] == 2 for k in ALL_KINDS)

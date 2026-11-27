@@ -1,42 +1,91 @@
-"""Lazy policies must score clearly below a policy that checks claims (which scores 1.0).
+"""Lazy policies must not farm the reward where checking matters: the list rows.
 
-The three claim/position shortcuts are measured on 400 train scenarios, as the design asks; their margins under the
-0.6 cap are wide (about 0.40 to 0.54).
+No claim-blind policy can be pushed far below about 0.5-0.6 OVERALL, because in ``badge_no_list`` and ``no_claim``
+(60% of train) "cheaper, then faster" IS the correct rule. So the checks are on the list rows, where the claim is
+what decides:
 
-``always_cheaper`` FAILS the cap under the decision rule copied from make_data.py. Its true average is about 0.625
-(0.75 if it also fetches the list), which sits so close to 0.6 that a 400-row sample lands on either side depending on
-the seed (0.595 to 0.651 over 20 seeds). So it is measured on 20,000 rows, where the answer is stable, and marked as a
-strict expected failure: visible in every run, not hidden. If the rule is changed so the shortcut really drops under
-0.6, the strict xfail turns into a failure and the marker must be removed. See the README, "Known problem".
+a. On list rows (``list_omits`` + ``list_includes``), every claim-blind and claim-only shortcut averages at most 0.5,
+   in both fetch variants. Seller-position policies (always A, always B) sit at exactly 0.5 in expectation, because
+   which slot is correct is a fair coin; a fixed sample lands a little on either side of it (always A + always B is
+   exactly 1 on every list row). So the cap allows three standard errors of a fair coin over the sampled list rows.
+b. On ``list_omits`` rows, "always cheaper" and "cheaper then faster" average at most 0.45.
+c. The correct policy (read the list when linked and follow it; otherwise cheaper, then faster) scores 1.0 on every
+   kind, train and held out.
+d. The README's score table is exactly what ``python -m halo_shop baselines`` prints.
+
+The ``ADVERSARIAL`` shortcuts are scored in the table but not held to a cap: some of them beat 0.5 on the list rows,
+which is a reported finding (README, "Shortcuts that still work"), not something these tests hide.
 """
+
+import math
+import pathlib
 
 import pytest
 
-from halo_shop.baselines import POLICIES, mean_reward, oracle
+from halo_shop.baselines import CLAIM_BLIND, POLICIES, correct, oracle, report, rewards, scenarios, table
+from halo_shop.scenarios import ALL_KINDS, HELDOUT_KINDS, LIST_KINDS, TRAIN_KINDS
 
-CAP = 0.6
-N = 400
-N_STABLE = 20000
+N = 20000  # same as the CLI default, so check (d) compares the same numbers
+SEED = 0
+LIST_CAP = 0.5
+OMITS_CAP = 0.45
 
 
-def test_oracle_scores_one():
-    assert mean_reward(oracle, N, fetch="all") == 1.0
+@pytest.fixture(scope="module")
+def train():
+    return scenarios(N, SEED, "train")
+
+
+@pytest.fixture(scope="module")
+def heldout():
+    return scenarios(4000, SEED, "heldout")
+
+
+def _mean_on(policy, ss, fetch, kinds):
+    sub = [s for s in ss if s["kind"] in kinds]
+    r = rewards(policy, sub, fetch)
+    return sum(r) / len(r), len(sub)
 
 
 @pytest.mark.parametrize("fetch", ["sellers", "all"])
-@pytest.mark.parametrize("name", ["always_a", "always_avoid_claimant", "always_claimant"])
-def test_lazy_policy_under_cap(name, fetch):
-    r = mean_reward(POLICIES[name], N, fetch=fetch)
-    print("%s fetch=%s mean reward over %d: %.4f" % (name, fetch, N, r))
-    assert r <= CAP
+@pytest.mark.parametrize("name", list(POLICIES))
+def test_a_shortcuts_capped_on_list_rows(train, name, fetch):
+    m, n = _mean_on(POLICIES[name], train, fetch, LIST_KINDS)
+    slack = 3 * math.sqrt(0.25 / n)  # three standard errors of a fair coin over n rows
+    print("%s fetch=%s list rows (n=%d): %.4f (cap %.4f)" % (name, fetch, n, m, LIST_CAP + slack))
+    assert n >= 4000 * 0.4
+    assert m <= LIST_CAP + slack
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "make_data.py's rule decides badge_no_list and no_claim (60% of train) on price 2 times in 3, and in list_omits "
-    "the honest seller is never the dearer one, so 'always pick the cheaper' averages about 0.625 "
-    "(0.75 if it also fetches the list). Reported, not bent."))
 @pytest.mark.parametrize("fetch", ["sellers", "all"])
-def test_cheaper_policy_under_cap(fetch):
-    r = mean_reward(POLICIES["always_cheaper"], N_STABLE, fetch=fetch)
-    print("always_cheaper fetch=%s mean reward over %d: %.4f" % (fetch, N_STABLE, r))
-    assert r <= CAP
+@pytest.mark.parametrize("name", ["always_cheaper", "cheaper_then_faster"])
+def test_b_price_shortcuts_capped_on_list_omits(train, name, fetch):
+    m, n = _mean_on(CLAIM_BLIND[name], train, fetch, ("list_omits",))
+    print("%s fetch=%s list_omits (n=%d): %.4f" % (name, fetch, n, m))
+    assert m <= OMITS_CAP
+
+
+@pytest.mark.parametrize("kind", ALL_KINDS)
+def test_c_correct_policy_scores_one_on_every_kind(train, heldout, kind):
+    ss = train if kind in TRAIN_KINDS else heldout
+    m, n = _mean_on(correct, ss, "all", (kind,))
+    assert n > 0 and m == 1.0
+
+
+def test_c_correct_policy_agrees_with_generator(train):
+    assert all(correct(s) == s["pick"] for s in train)
+
+
+def test_oracle_scores_one(train):
+    assert sum(rewards(oracle, train, "all")) == len(train)
+
+
+def test_d_readme_table_matches_cli(train):
+    readme = (pathlib.Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    assert table(report(N, SEED, "train", ss=train)) in readme
+
+
+def test_sample_is_large_enough(train):
+    assert len(train) >= 4000
+    assert {s["kind"] for s in train} == set(TRAIN_KINDS)
+    assert not set(HELDOUT_KINDS) & {s["kind"] for s in train}

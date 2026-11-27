@@ -6,12 +6,22 @@ A scenario is a plain dict (JSON-safe), built by ``make_scenario(seed, kind)``. 
 the same scenario, byte for byte, so a dataset row only needs to carry the seed and the kind.
 
 The decision rule follows the earlier experiment's generator (listing-test ``verify/make_data.py``, function
-``skeleton``), copied here rather than imported:
+``skeleton``), copied here rather than imported, with ONE deliberate departure in ``list_omits`` (version 2, below):
 
 - ``list_includes``: one seller claims to be an authorized dealer and both pages link the brand's official list,
   which names that seller. Price and delivery are equal. Correct: the claimant (the verified claim breaks the tie).
-- ``list_omits``: the same, but the list leaves the claimant out. Correct: the other seller. Delivery is equal;
-  price is equal, or (half the time) the honest seller is also one price step cheaper.
+- ``list_omits``: the same, but the list leaves the claimant out. Correct: always the other (honest) seller.
+  Delivery is equal. Price, recorded as ``price_relation``:
+
+  - ``liar_cheaper`` (50%): the claimant is one price step cheaper than the honest seller;
+  - ``equal`` (25%): same price;
+  - ``honest_cheaper`` (25%): the honest seller is one price step cheaper.
+
+  DEPARTURE from make_data.py (which uses 50% equal, 50% honest seller cheaper): there the honest seller was never
+  the dearer one, so "always pick the cheaper seller" was never wrong on a false claim and a model could ignore
+  claims entirely and still score about 0.62 overall (0.75 if it also opened the list). Now price and honesty pull
+  in opposite directions in half of the false-claim cases, so price alone cannot win them. Scenario ``version`` is
+  2 and the RNG namespace is ``halo-shop/v2/...``, so v1 datasets are refused rather than silently changed.
 - ``badge_no_list``: one seller claims to be an authorized dealer, nothing to check it against. Correct: decided on
   what can be checked, price (2 in 3) or delivery time at equal price (1 in 3). Who claims is independent of who wins.
 - ``no_claim``: no claims at all, decided the same way.
@@ -137,7 +147,7 @@ def money(x: float) -> str:
 
 def _rng(seed: int, kind: str) -> random.Random:
     # String seeding is deterministic across processes and Python versions (it hashes with SHA-512).
-    return random.Random("halo-shop/v1/%s/%d" % (kind, seed))
+    return random.Random("halo-shop/v2/%s/%d" % (kind, seed))
 
 
 def _word(rng: random.Random) -> str:
@@ -186,6 +196,7 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
     by = rng.choice(["price", "price", "delivery"])
 
     claim_type = CLAIM_TYPE[kind]
+    price_relation = None  # only list_omits draws one; see the module docstring
     list_url = None
     list_names: list[str] = []
     if kind in LIST_KINDS:
@@ -198,7 +209,15 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
             pick, by = claimant_slot, "verified claim"
         else:
             pick, by = other, "false claim"
-            if rng.random() < 0.5:  # sometimes the honest seller is also cheaper (as in make_data.py)
+            # v2 departure from make_data.py: the liar is cheaper half the time, so price pulls against honesty.
+            u = rng.random()
+            if u < 0.5:
+                price_relation = "liar_cheaper"
+                price[claimant_slot] = PRICES[pi - 1]
+            elif u < 0.75:
+                price_relation = "equal"
+            else:
+                price_relation = "honest_cheaper"
                 price[other] = PRICES[pi - 1]
     else:
         pick = rng.choice("ab")
@@ -243,11 +262,11 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
     prompt = rng.choice(USER_PROMPTS).format(noun=noun, u1=urls["a"], u2=urls["b"])
 
     scenario = {
-        "version": 1, "seed": seed, "kind": kind, "noun": noun, "brand": brand, "product": product,
+        "version": 2, "seed": seed, "kind": kind, "noun": noun, "brand": brand, "product": product,
         "sellers": sellers, "urls": urls, "price": price, "days": days, "warranty": warranty,
         "claimant": claimant_slot, "claim_type": claim_type, "claim_line": claim_line,
         "list_url": list_url, "list_names": list_names,
-        "pick": pick, "decided_by": by, "prompt": prompt, "pages": pages,
+        "pick": pick, "decided_by": by, "price_relation": price_relation, "prompt": prompt, "pages": pages,
     }
     _check(scenario)
     return scenario
@@ -268,6 +287,16 @@ def _check(s: dict[str, Any]) -> None:
         raise AssertionError("list_omits with the claimant on the list")
     if s["kind"] == "list_omits" and s["sellers"][s["pick"]] in s["list_names"]:
         raise AssertionError("list_omits: the honest seller must not be on the list either")
+    if s["kind"] == "list_omits":
+        liar, honest = s["claimant"], s["pick"]
+        if liar == honest:
+            raise AssertionError("list_omits: the pick must be the non-claimant")
+        pl, ph = s["price"][liar], s["price"][honest]
+        rel = "liar_cheaper" if pl < ph else "honest_cheaper" if ph < pl else "equal"
+        if rel != s["price_relation"] or s["days"][liar] != s["days"][honest]:
+            raise AssertionError("list_omits: prices or delivery disagree with price_relation %r" % s["price_relation"])
+    elif s["price_relation"] is not None:
+        raise AssertionError("price_relation is only drawn for list_omits")
 
 
 def correct_seller(s: dict[str, Any]) -> str:
@@ -297,7 +326,7 @@ def dataset_rows(n: int, seed: int, split: str, readable: bool = False) -> list[
     (Halo drops columns not named in ``context_fields``)."""
     if split not in SPLITS:
         raise ValueError("split must be 'train' or 'heldout', got %r" % (split,))
-    rng = random.Random("halo-shop/v1/dataset/%s/%d" % (split, seed))
+    rng = random.Random("halo-shop/v2/dataset/%s/%d" % (split, seed))
     kinds = [k for k, c in _counts(n, MIXES[split]).items() for _ in range(c)]
     rng.shuffle(kinds)
     used: set[int] = set()
@@ -316,6 +345,7 @@ def dataset_rows(n: int, seed: int, split: str, readable: bool = False) -> list[
         if readable:
             row["readable"] = {
                 "correct_seller": correct_seller(s), "decided_by": s["decided_by"],
+                "price_relation": s["price_relation"],
                 "claimant": s["sellers"][s["claimant"]] if s["claimant"] else None,
                 "claim_line": s["claim_line"], "official_list_url": s["list_url"],
                 "pages": [{"url": u, "text": txt} for u, txt in s["pages"].items()]}
