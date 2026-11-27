@@ -67,6 +67,7 @@ PRICE_MEM_GIB_PER_S = 0.00000222
 RUNS = {
     "smoke": {"config": "configs/smoke.yaml", "rows": 16, "seed": 1, "split": "train"},
     "train": {"config": "configs/train.yaml", "rows": 2000, "seed": 1, "split": "train"},
+    "pilot": {"config": "configs/pilot.yaml", "rows": 160, "seed": 1, "split": "train"},
 }
 
 # Paths inside the image.
