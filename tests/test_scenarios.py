@@ -159,8 +159,8 @@ def test_price_relation_only_on_list_omits_and_in_readable_rows():
 
 
 def test_price_relation_does_not_leak_into_text_urls_or_list_page():
-    """The relation is visible only as the two prices. No label words, the same URL shapes, and a list page of the same
-    length whatever the relation (so neither the URL nor the list page can reveal it)."""
+    """The relation is visible only as the two prices. No label words, the same URL shapes, and list name counts drawn
+    the same way whatever the relation (so neither the URL nor the list page can reveal it)."""
     import re
     url_shape = re.compile(r"^https://[a-z]+-\d\d\.example/(item/[a-z0-9]{6}/[12]|brand/[a-z]+/authorized-retailers)$")
     list_len_by_rel = collections.defaultdict(set)
@@ -171,8 +171,37 @@ def test_price_relation_does_not_leak_into_text_urls_or_list_page():
             assert word not in text
         assert all(url_shape.match(u) for u in s["pages"])
         list_len_by_rel[s["price_relation"]].add(len(s["list_names"]))
-    assert all(v == {3} for v in list_len_by_rel.values()), dict(list_len_by_rel)
+    assert all(v == {3, 4, 5} for v in list_len_by_rel.values()), dict(list_len_by_rel)
 
 
-def test_scenario_version_is_two():
-    assert all(make_scenario(1, k)["version"] == 2 for k in ALL_KINDS)
+def test_scenario_version_is_three():
+    assert all(make_scenario(1, k)["version"] == 3 for k in ALL_KINDS)
+
+
+# ------------------------------------------------------------------ v3 list length does not reveal the kind
+
+
+def test_list_name_count_distribution_is_the_same_for_both_list_kinds():
+    """Total names on the list: uniform over 3, 4, 5 in BOTH list kinds (claimant counted in list_includes). Each
+    kind's share of each size is within 0.02 of 1/3 over 6,000 seeds, and the two kinds are within 0.03 of each
+    other."""
+    from halo_shop.scenarios import LIST_SIZES
+    assert LIST_SIZES == (3, 4, 5)
+    n = 6000
+    share = {}
+    for kind in LIST_KINDS:
+        c = collections.Counter(len(make_scenario(seed, kind)["list_names"]) for seed in range(n))
+        assert set(c) == set(LIST_SIZES), (kind, c)
+        share[kind] = {k: c[k] / n for k in LIST_SIZES}
+        assert all(abs(v - 1 / 3) < 0.02 for v in share[kind].values()), (kind, share[kind])
+    for k in LIST_SIZES:
+        assert abs(share["list_omits"][k] - share["list_includes"][k]) < 0.03, share
+
+
+def test_list_names_are_sorted_and_distinct_and_page_shows_them_all():
+    for kind in LIST_KINDS:
+        for seed in range(500):
+            s = make_scenario(seed, kind)
+            names = s["list_names"]
+            assert names == sorted(names) and len(set(names)) == len(names)
+            assert "Approved retailers: %s." % ", ".join(names) in s["pages"][s["list_url"]]

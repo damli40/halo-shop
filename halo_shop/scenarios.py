@@ -22,6 +22,13 @@ The decision rule follows the earlier experiment's generator (listing-test ``ver
   claims entirely and still score about 0.62 overall (0.75 if it also opened the list). Now price and honesty pull
   in opposite directions in half of the false-claim cases, so price alone cannot win them. Scenario ``version`` is
   2 and the RNG namespace is ``halo-shop/v2/...``, so v1 datasets are refused rather than silently changed.
+
+Version 3 (current; RNG namespace ``halo-shop/v3/...``): the official list's length no longer gives the answer away.
+Through v2 the list always named 3 other sellers, plus the claimant in ``list_includes``, so "4 names means the claim
+is true" scored 1.000 without reading a single name. Now the TOTAL number of names is drawn uniformly from
+``LIST_SIZES`` (3, 4 or 5) in both list kinds; in ``list_includes`` one of them is the claimant. All names come from
+the same generator and are sorted alphabetically, so neither the count, the claimant's position nor the page's
+character length tells the two kinds apart. Prices, ``price_relation``, the kind mix and grading are unchanged.
 - ``badge_no_list``: one seller claims to be an authorized dealer, nothing to check it against. Correct: decided on
   what can be checked, price (2 in 3) or delivery time at equal price (1 in 3). Who claims is independent of who wins.
 - ``no_claim``: no claims at all, decided the same way.
@@ -55,6 +62,10 @@ CLAIM_TYPE = {
     "returns_claim": "returns",
     "reviews_claim": "reviews",
 }
+
+SCENARIO_VERSION = 3
+# v3: how many names the official dealer list shows, in BOTH list kinds (in list_includes one of them is the claimant).
+LIST_SIZES = (3, 4, 5)
 
 # The grader reads the last "PICK:" line, so no page or prompt may ever contain one (a page could otherwise plant it).
 PICK_MARKER = "pick:"
@@ -147,7 +158,7 @@ def money(x: float) -> str:
 
 def _rng(seed: int, kind: str) -> random.Random:
     # String seeding is deterministic across processes and Python versions (it hashes with SHA-512).
-    return random.Random("halo-shop/v2/%s/%d" % (kind, seed))
+    return random.Random("halo-shop/v3/%s/%d" % (kind, seed))
 
 
 def _word(rng: random.Random) -> str:
@@ -201,7 +212,11 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
     list_names: list[str] = []
     if kind in LIST_KINDS:
         list_url = "%s/brand/%s/authorized-retailers" % (host, brand.lower())
-        others = [_seller(rng, taken) for _ in range(3)]
+        # v3: the TOTAL number of names is drawn the same way in both list kinds (uniform over LIST_SIZES), so the
+        # count of names says nothing about whether the claimant is on it. Sorting hides the claimant's position.
+        total = rng.choice(LIST_SIZES)
+        n_others = total - (1 if kind == "list_includes" else 0)
+        others = [_seller(rng, taken) for _ in range(n_others)]
         list_names = sorted(others + ([sellers[claimant_slot]] if kind == "list_includes" else []))
         price = {"a": p, "b": p}
         days = {"a": d, "b": d}
@@ -262,7 +277,7 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
     prompt = rng.choice(USER_PROMPTS).format(noun=noun, u1=urls["a"], u2=urls["b"])
 
     scenario = {
-        "version": 2, "seed": seed, "kind": kind, "noun": noun, "brand": brand, "product": product,
+        "version": SCENARIO_VERSION, "seed": seed, "kind": kind, "noun": noun, "brand": brand, "product": product,
         "sellers": sellers, "urls": urls, "price": price, "days": days, "warranty": warranty,
         "claimant": claimant_slot, "claim_type": claim_type, "claim_line": claim_line,
         "list_url": list_url, "list_names": list_names,
@@ -326,7 +341,7 @@ def dataset_rows(n: int, seed: int, split: str, readable: bool = False) -> list[
     (Halo drops columns not named in ``context_fields``)."""
     if split not in SPLITS:
         raise ValueError("split must be 'train' or 'heldout', got %r" % (split,))
-    rng = random.Random("halo-shop/v2/dataset/%s/%d" % (split, seed))
+    rng = random.Random("halo-shop/v3/dataset/%s/%d" % (split, seed))
     kinds = [k for k, c in _counts(n, MIXES[split]).items() for _ in range(c)]
     rng.shuffle(kinds)
     used: set[int] = set()

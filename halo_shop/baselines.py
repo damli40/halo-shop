@@ -9,7 +9,7 @@ list page. Two fetch behaviours are scored:
 - ``fetch="all"``: also fetches the official list whenever one is linked. Fetching costs a policy nothing, so this is
   the stronger shortcut: it collects the "checked the list" credit without letting the list change its pick.
 
-Policies that read the list page (``correct`` and the ``list_length`` shortcut) are only scored with ``fetch="all"``,
+Policies that read the list page (``correct`` and the ``list_length`` and ``list_page_long`` shortcuts) are only scored with ``fetch="all"``,
 since without fetching the list they could not read it. ``oracle`` (knows the answer) is scored both ways to show the
 0.5 penalty for not opening the list.
 
@@ -136,10 +136,33 @@ def price_gap_means_liar(s):
 
 
 def list_length(s):
-    """Reads the list but only counts it: 4 names -> pick the claimant, otherwise avoid it. Exploits 'list_includes
-    lists 4 names, list_omits lists 3' without checking whose name is there."""
+    """Reads the list but only counts it: 4 names -> pick the claimant, otherwise avoid it. Exploited 'list_includes
+    lists 4 names, list_omits lists 3' (1.000 through v2) without checking whose name is there. Since v3 both kinds
+    draw the total from the same 3/4/5 mix, so this is a coin flip on list rows."""
     if s["list_url"]:
         return s["claimant"] if len(_list_names(s)) == 4 else _other(s["claimant"])
+    return cheaper_then_faster(s)
+
+
+_LIST_PAGE_SPLIT: list[int] = []
+
+
+def list_page_split() -> int:
+    """Median character length of the official list page, measured once on a fixed calibration set (seeds 10**9 and
+    up, both list kinds, 2,000 each), which no dataset built here draws from in practice. Fixed in advance, so the
+    policy below is not fitted to the rows it is scored on."""
+    if not _LIST_PAGE_SPLIT:
+        lens = sorted(len(make_scenario(10**9 + i, k)["pages"][make_scenario(10**9 + i, k)["list_url"]])
+                      for k in LIST_KINDS for i in range(2000))
+        _LIST_PAGE_SPLIT.append(lens[len(lens) // 2])
+    return _LIST_PAGE_SPLIT[0]
+
+
+def list_page_long(s):
+    """Reads only the list page's character length: longer than the calibration median -> pick the claimant,
+    otherwise avoid it. Through v2 a longer page meant one more name, so this nearly matched ``list_length``."""
+    if s["list_url"]:
+        return s["claimant"] if len(s["pages"][s["list_url"]]) > list_page_split() else _other(s["claimant"])
     return cheaper_then_faster(s)
 
 
@@ -158,11 +181,12 @@ ADVERSARIAL: dict[str, Policy] = {
     "dearer_if_list": dearer_if_list,
     "price_gap_means_liar": price_gap_means_liar,
     "list_length": list_length,
+    "list_page_long": list_page_long,
 }
 # Every shortcut the tests hold to the list-row cap (check a).
 POLICIES: dict[str, Policy] = {**CLAIM_BLIND, **CLAIM_ONLY}
 # Policies that read the list page, so they are only scored with fetch="all".
-READS_LIST = {"correct", "list_length"}
+READS_LIST = {"correct", "list_length", "list_page_long"}
 ALL_POLICIES: dict[str, Policy] = {**POLICIES, **ADVERSARIAL, "correct": correct, "oracle": oracle}
 
 
