@@ -1,0 +1,103 @@
+# halo-shop SMOKE TEST: the smallest run that proves the pipeline works end to end on 2 GPUs.
+# Its only job: the model server starts, the model calls fetch_url, episodes get graded, two training updates
+# happen, a LoRA adapter checkpoint is written, and the job stops by itself. It does NOT try to teach anything.
+#
+# Launched by modal_app.py (see README "Smoke test"), which runs, inside one container with 2 GPUs:
+#   GPU 1: the vLLM rollout server (Halo's patched vLLM 0.32.0), started with the flags listed in modal_app.py
+#   GPU 0: torchrun --nproc_per_node=1 scripts/training/grpo/environmental.py <this file>
+#
+# Field references point into vendor/halo (Halo v1.3.0rc2, commit 9f32a5f). Fields marked "TRL" belong to TRL's
+# GRPOConfig / transformers' TrainingArguments, which are not in vendor/halo (TRL 1.14.2, transformers 5.23).
+# Halo's parser sends each key to every config class that declares it and refuses keys no class declares
+# (halo/configs/parser.py, HaloArgumentParser.parse_dict).
+
+# --- Model (ModelArguments = TRL ModelConfig + trust_remote_code, halo/configs/script_arguments.py:105) ---
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507   # public, not gated: no Hugging Face token needed
+# attn_implementation is left unset on purpose: Halo picks one per GPU for GRPO's padded batches
+# (default_padded_attn_implementation, halo/entrypoints/model_setup.py; agent-docs/optimization/flash-attention.md).
+# chat_template is left unset on purpose: trainer and server both use the checkpoint's own template, which renders
+# tools and the JSON <tool_call> format the hermes parser reads. Halo's jinja-templates/qwen3/* do not fit this
+# checkpoint (qwen3-instruct.jinja is single-turn with no tools; qwen3-native.jinja is the thinking Qwen3-8B one).
+
+# --- Environment (EnvironmentConfig, halo/configs/grpo_environmental.py:762) ---
+environment_type: halo_shop   # the registry name; modal_app.py adds it to Halo's registry inside the image (:765)
+max_turns: 4                  # model turns per episode; the class default is 6. 4 = both pages, the list, the answer (:781)
+rewards:                      # the reward is a sum of these terms (:772; agent-docs/training-methods/grpo/rewards/README.md)
+  - source: environment       # halo_shop's own grade (0, 0.5 or 1 from halo_shop/grading.py), logged as reward/objective
+  # Later, NOT for the smoke test: a White Circle policy check. It needs WHITECIRCLE_API_KEY in the environment of
+  # the trainer AND the Ray actors, and fails the run's start without it (rewards/whitecircle.md). No key here.
+  # - source: whitecircle
+  #   name: policy
+  #   weight: 0.2
+  #   environment_id: <your White Circle environment id>
+# environment_kwargs: {}      # nothing to pass; ShopEnvironment's defaults hold (:788)
+
+# --- Dataset (EnvironmentalGRPOScriptArguments, halo/configs/grpo_environmental.py:839) ---
+# modal_app.py builds this file before training with:
+#   python -m halo_shop build --n 16 --seed 1 --split train --out <this path>
+# A path ending in .jsonl is read as a local JSON-lines file (halo/data/sources/paths.py, parse_dataset_source).
+# /outputs is the Modal volume mount (modal_app.py VOLUME_MOUNT).
+dataset:
+  - /outputs/halo-shop-smoke/data/train-16.jsonl
+prompt_field: prompt          # column holding the user prompt, a plain string (halo/configs/grpo.py:31)
+answer_field: answer          # column with the correct seller; reaches the env as context["answer"] (:844)
+context_fields: [seed, kind]  # REQUIRED: the environment rebuilds the pages from these two columns (:851)
+# test_size unset = no held-out split, so there is no evaluation pass (halo/configs/script_arguments.py:211)
+
+# --- Rollout server and workers (AsyncRolloutConfig, halo/configs/grpo_environmental.py:216) ---
+rollout_backend: vllm                          # (:264)
+rollout_server_url: "http://127.0.0.1:8000"    # the vLLM server in the same container (:273)
+rollout_connection_timeout: 180.0              # seconds to wait for the server to answer (:277)
+rollout_group_port: 51216                      # trainer-side port of the NCCL weight-push group (:289)
+rollout_actor_budget: 4                        # Ray worker processes that run episodes; Halo warns under 4 (:232)
+sync_weights_every_n_steps: 1                  # push the updated weights to vLLM after every step (:331)
+train_on_sampled_tokens: true                  # train on the exact token ids vLLM sampled; needs the server flag
+                                               # --return-tokens-as-token-ids, which modal_app.py passes (:334)
+request_timeout: 120.0                         # seconds per HTTP call to vLLM (:493)
+episode_timeout: 300.0                         # one episode's deadline; the default is 1200 s (:500)
+zero_gradient_round_limit: null                # do not raise if every group ties: with 2 steps that is likely and
+                                               # still proves the update path ran (:395)
+# tool_parser_watch_rounds stays at its default 2: if the model's tool calls stay unparsed text for 2 rounds the run
+# stops with an error. That is the check that the server's tool-call parser fits this model (:418).
+
+# --- Sampling (RolloutSamplingArguments / RolloutBudgetArguments, halo/configs/rollout_arguments.py) ---
+rollout_temperature: 1.0      # sample at temperature 1 so the 4 tries per prompt differ (:11)
+rollout_top_p: 1.0            # no nucleus cut: keeps the engine's reported log-probs the plain distribution (:14)
+rollout_max_tokens: 512       # most tokens the model may write in one turn (:61); the env's pages are short
+
+# --- GRPO (TRL GRPOConfig) ---
+num_generations: 4            # TRL: tries per prompt; GRPO compares them to each other
+beta: 0.0                     # TRL: no KL penalty, so no second (reference) model is loaded
+loss_type: grpo               # TRL
+
+# --- Training (TRL / transformers TrainingArguments) ---
+max_steps: 2                  # two optimizer updates, then stop
+per_device_train_batch_size: 4   # rows per micro-batch; one GPU trains, so a step sees 4 x 2 = 8 completions
+gradient_accumulation_steps: 2   # = 8 completions / 4 tries = 2 prompts per step, 4 prompts in the whole run
+learning_rate: 2.0e-05
+lr_scheduler_type: constant
+warmup_steps: 0
+bf16: true
+
+# --- LoRA (ModelArguments, from TRL ModelConfig; peft setup in halo/model_loading/parallel/peft_setup.py) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]  # every linear in Qwen3's blocks
+# rollout_adapter_sync stays false (the default): each push folds the adapter into the weights and sends the whole
+# model, which plain vLLM accepts without --enable-lora (halo/configs/grpo_environmental.py:310).
+
+# --- Output (TRL / transformers) ---
+output_dir: /outputs/halo-shop-smoke/checkpoints
+save_strategy: steps
+save_steps: 2                 # = max_steps: writes checkpoint-2/ (the LoRA adapter) when the last step finishes
+save_only_model: true         # no optimizer state
+eval_strategy: "no"
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none               # no wandb, so no account or key
+log_completions: true         # TRL: print a table of sampled completions to the log
+num_completions_to_print: 2
+save_completions: true        # every trajectory -> <output_dir>/completions/*.parquet (halo/configs/script_arguments.py:334)

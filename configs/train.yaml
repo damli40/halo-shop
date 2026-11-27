@@ -1,0 +1,83 @@
+# halo-shop FULL RUN DRAFT. UNTESTED: nothing in this file has run. Run configs/smoke.yaml first; change this
+# file only after the smoke test passes, and expect to retune the fields marked UNTESTED.
+#
+# Same 2-GPU layout and launcher as the smoke test (modal_app.py --config train). Field references point into
+# vendor/halo (Halo v1.3.0rc2, commit 9f32a5f); see configs/smoke.yaml for what every field does.
+# Fields that DIFFER from smoke.yaml carry the tag "UNTESTED (smoke: <value>)".
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+
+# --- Environment (EnvironmentConfig, halo/configs/grpo_environmental.py:762) ---
+environment_type: halo_shop
+max_turns: 6                  # UNTESTED (smoke: 4). The class default; room for one-page-at-a-time fetching
+rewards:
+  - source: environment
+  # Later: a White Circle policy term. Needs WHITECIRCLE_API_KEY (from a Modal secret, never this file).
+  # - source: whitecircle
+  #   name: policy
+  #   weight: 0.2
+  #   environment_id: <your White Circle environment id>
+
+# --- Dataset ---
+# modal_app.py builds it with: python -m halo_shop build --n 2000 --seed 1 --split train --out <this path>
+dataset:
+  - /outputs/halo-shop-train/data/train-2000.jsonl   # UNTESTED (smoke: 16 rows)
+prompt_field: prompt
+answer_field: answer
+context_fields: [seed, kind]
+# No in-training evaluation. Score the held-out kinds afterwards with Halo's
+# scripts/environments/inference/eval_env.py on a `--split heldout` dataset.
+
+# --- Rollout server and workers (AsyncRolloutConfig) ---
+rollout_backend: vllm
+rollout_server_url: "http://127.0.0.1:8000"
+rollout_connection_timeout: 180.0
+rollout_group_port: 51216
+rollout_actor_budget: 16      # UNTESTED (smoke: 4)
+sync_weights_every_n_steps: 1
+train_on_sampled_tokens: true
+request_timeout: 120.0
+episode_timeout: 600.0        # UNTESTED (smoke: 300)
+# zero_gradient_round_limit: default 50 (smoke: null). A real run SHOULD stop if 50 rounds in a row train nothing.
+
+# --- Sampling ---
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_max_tokens: 1024      # UNTESTED (smoke: 512)
+
+# --- GRPO ---
+num_generations: 8            # UNTESTED (smoke: 4). More tries per prompt = more groups with a mix of rewards
+beta: 0.0
+loss_type: grpo
+
+# --- Training ---
+num_train_epochs: 1           # UNTESTED (smoke: max_steps 2). 2000 rows / 8 prompts per step = 250 steps
+per_device_train_batch_size: 16  # UNTESTED (smoke: 4)
+gradient_accumulation_steps: 4   # UNTESTED (smoke: 2). 16 x 4 = 64 completions / 8 tries = 8 prompts per step
+learning_rate: 1.0e-05        # UNTESTED (smoke: 2e-5)
+lr_scheduler_type: cosine     # UNTESTED (smoke: constant)
+warmup_steps: 10              # UNTESTED (smoke: 0)
+bf16: true
+
+# --- LoRA ---
+use_peft: true
+lora_r: 32                    # UNTESTED (smoke: 16)
+lora_alpha: 64                # UNTESTED (smoke: 32)
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+# --- Output ---
+output_dir: /outputs/halo-shop-train/checkpoints   # UNTESTED (smoke: /outputs/halo-shop-smoke/checkpoints)
+save_strategy: steps
+save_steps: 50                # UNTESTED (smoke: 2)
+save_total_limit: 3           # UNTESTED (smoke: unset)
+save_only_model: true
+eval_strategy: "no"
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none               # switch to wandb once a WANDB_API_KEY Modal secret exists
+log_completions: true
+num_completions_to_print: 2
+save_completions: true

@@ -50,6 +50,18 @@ def fetch_url(url: str) -> str:
     return page if page is not None else NOT_FOUND
 
 
+def prompt_text(prompt: Any) -> Any:
+    """The user's text, from a bare string or from a message list with exactly one user turn of plain text.
+    Anything else is returned unchanged, so it never equals a generated prompt and the row is refused."""
+    if isinstance(prompt, str):
+        return prompt
+    if isinstance(prompt, list):
+        users = [m for m in prompt if isinstance(m, dict) and m.get("role") == "user"]
+        if len(users) == 1 and isinstance(users[0].get("content"), str):
+            return users[0]["content"]
+    return prompt
+
+
 def build_tools() -> NativeToolRegistry:
     return NativeToolRegistry().register(NativeTool(
         name="fetch_url",
@@ -110,7 +122,9 @@ class ShopEnvironment(NativeToolUseEnvironment):
             raise ValueError("halo_shop row (seed %s, kind %s): answer %r but the generator picks %r. Rebuild the "
                              "dataset with this version." % (ctx["seed"], ctx["kind"], expected,
                                                                 correct_seller(scenario)))
-        if isinstance(prompt, str) and prompt != scenario["prompt"]:
+        # A training run hands the prompt over as a message list (Halo's environmental.py turns the string column
+        # into [{"role": "user", ...}]), so compare the user turn's text, not only a bare string.
+        if prompt_text(prompt) != scenario["prompt"]:
             raise ValueError("halo_shop row (seed %s, kind %s): prompt does not match the generator's. Rebuild the "
                              "dataset with this version." % (ctx["seed"], ctx["kind"]))
         trajectory = super()._reset_single(prompt, context)

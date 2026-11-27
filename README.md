@@ -9,7 +9,8 @@ The model can open pages with one tool, `fetch_url`. Sometimes one seller says i
 the brand's official dealer list. The model is rewarded for recommending the right seller, and in those cases for
 actually opening the list to check the claim.
 
-This is the first, CPU-only piece. There is no training run and no GPU work here.
+This is the CPU-tested environment plus a ready-to-approve Modal smoke test (see "Smoke test" below). Nothing has
+run on a GPU yet.
 
 ## What is in it
 
@@ -20,6 +21,10 @@ This is the first, CPU-only piece. There is no training run and no GPU work here
 | `halo_shop/baselines.py` | "Lazy" shortcut policies (always pick seller A, always pick the cheaper one, and so on) used to check that the reward cannot be farmed. | no |
 | `halo_shop/env.py` | The Halo adapter: `ShopEnvironment`, built on Halo's `NativeToolUseEnvironment`, with the `fetch_url` tool. | yes |
 | `samples/train-20.jsonl`, `samples/heldout-20.jsonl` | 20 example rows each, with the page texts added so a person can read them. | - |
+| `configs/smoke.yaml`, `configs/train.yaml` | The smoke-test run (2 updates, LoRA) and the full-run draft (UNTESTED). | yes |
+| `modal_app.py` | Launches a run on Modal: 2 H100s, Halo's images, a hard 60-minute limit. | on Modal |
+| `scripts/patch_halo_registry.py` | Adds `halo_shop` to Halo's environment registry inside the image. | yes |
+| `scripts/validate_configs_with_halo.py` | Parses a YAML with Halo's own config classes on a Mac. | yes |
 
 Scenarios follow the earlier experiment's plan (listing-test `TEST-PLAN-VERIFY.md`) and copy its generator's ideas
 and decision rule (`verify/make_data.py`), **with two deliberate changes to the list kinds' prices**: `list_omits`
@@ -340,8 +345,23 @@ uv pip install --python .venv/bin/python "torch>=2.11,<2.12" "transformers>=5.23
     "openai>=1.44.1,<2" httpx "mcp>=1.30,<2" requests "ddgs>=9.10,<10"
 ```
 
-`halo.configs.grpo_environmental` still cannot be imported this way (it pulls in Triton kernels), so the adapter tests
-build the environment config dict by hand. It is the same dict `EnvironmentConfig(...).to_env_config()` returns.
+`halo.configs.grpo_environmental` still cannot be imported this way, so the adapter tests build the environment config
+dict by hand (the same dict `EnvironmentConfig(...).to_env_config()` returns). **The exact cause:**
+`grpo_environmental` imports `halo.configs.grpo` -> `halo.models.fp8_rollout` -> `halo.kernels.lowp.block_fp8` ->
+`halo.kernels.lowp.quantization`, whose line 14 is `from triton.runtime.jit import JITFunction`. Triton (the GPU
+kernel compiler) has no macOS wheel, so the import stops with `No module named 'triton'`. The config classes never use
+Triton. `scripts/validate_configs_with_halo.py` puts an inert stand-in for Triton in place (after importing `halo`, so
+transformers still sees no Triton) and runs the same parse Halo's training script runs first:
+
+```bash
+uv pip install --python .venv/bin/python --target /tmp/halo-validate-deps --no-deps \
+    "trl>=1.14.2,<1.15" "accelerate>=1.11,<1.12" "ruamel-yaml>=0.19.1,<0.20"
+PYTHONPATH=/tmp/halo-validate-deps .venv/bin/python scripts/validate_configs_with_halo.py configs/smoke.yaml configs/train.yaml
+```
+
+It catches misspelled keys (Halo refuses them), wrong types and each class's own field checks. It cannot check
+anything that needs a GPU, a model or a server (see "What the local checks do not cover"). With those packages on
+`PYTHONPATH`, `tests/test_configs.py::test_halo_config_classes_accept_both_yamls` runs it too; otherwise it skips.
 
 ## Using it in a Halo training run
 
@@ -360,15 +380,208 @@ library Halo uses to run rollouts in parallel processes). Those workers only kno
 `halo/environments/registry.py` registers when it is imported. Calling `halo_shop.env.register()` in your launch
 script passes the startup check and then fails every rollout with `Unknown environment type`. Do one of these:
 
-1. In the training image's copy of Halo, add to `_register_builtins()` in `halo/environments/registry.py`:
-   `register_environment("halo_shop", lambda c: ShopEnvironment(**c))` (with the import), or
+1. In the training image's copy of Halo, register it in `halo/environments/registry.py`. `modal_app.py` does this:
+   `scripts/patch_halo_registry.py` appends `from halo_shop.env import register; register()` to the end of that file
+   at image build, and the build then checks that `halo_shop` is registered. Or
 2. skip the registry and pass the class from Python:
    `DistributedAsyncEnvironmentalGRPOTrainer(..., environment_cls=ShopEnvironment, environment_kwargs={...})`.
+   Halo's YAML training script (`scripts/training/grpo/environmental.py`) does not take this route; it always passes
+   `environment_config`, so a YAML launch needs option 1.
+
+**The prompt guard now covers the trainer's prompt shape.** Halo's training script hands the environment the prompt as
+a message list (`[{"role": "user", "content": ...}]`), not the string from the dataset. The check that refuses a row
+whose prompt the generator no longer reproduces used to run only on a bare string, so during training it never ran.
+It now reads the user turn's text from a list too (`halo_shop/env.py`, `prompt_text`), with a test.
+
+## Smoke test
+
+**What it proves, and nothing more:** the vLLM model server starts, the model calls `fetch_url`, episodes are graded,
+two training updates happen, a LoRA adapter (a small add-on to the model's weights that training changes, 33 million
+numbers here, roughly 70 to 130 MB) is saved, and the job stops by itself. It does not show the model learns anything.
+
+### The one command
+
+```bash
+modal run modal_app.py
+```
+
+Before that, once, by you (nothing here logs in or creates anything for you):
+
+1. `pip install modal` (any Python 3.10+), then `modal setup` to log in to your Modal account.
+2. Optional: a Hugging Face token. The model (`Qwen/Qwen3-4B-Instruct-2507`) is public and not gated, so none is
+   needed. If you hit download rate limits: `modal secret create huggingface HF_TOKEN=<your token>`, then run
+   `HALO_SHOP_HF_SECRET=huggingface modal run modal_app.py`. The token never goes in a file here.
+3. Run the command from this folder (it uploads `halo_shop/`, `configs/` and `scripts/patch_halo_registry.py`).
+
+The first run also builds the image (Halo's 14.6 GB trainer image plus the 9.5 GB vLLM image, compressed sizes read
+from the registry on Nov 27). That happens on Modal's CPU builders before any GPU starts; later runs reuse it.
+
+### What success looks like in the log
+
+Lines are prefixed `[halo-shop]` (this script), `[vllm]` (the server) and `[train]` (Halo's trainer). In order:
+
+```
+[halo-shop] STAGE gpu_check
+[halo-shop] GPUs: NVIDIA H100 80GB HBM3, ... | NVIDIA H100 80GB HBM3, ...
+[halo-shop] CUDA ok in the trainer stack: ...      and the same for the vLLM stack
+[halo-shop] wrote 16 rows to /outputs/halo-shop-smoke/data/train-16.jsonl
+[halo-shop] vLLM is healthy after ... s
+[train] ... Starting Environmental GRPO (halo_shop) training ...
+[train] ... a table of sampled completions, then loss / reward lines for step 1 and step 2
+[train] ... Environmental GRPO (halo_shop) training completed successfully!
+HALO-SHOP SMOKE: PASS | run=smoke-... | stage=done | episodes=16 | with_fetch_url=... | mean_reward=... | adapter=/outputs/halo-shop-smoke/checkpoints/checkpoint-2 | ... min | est $...
+```
+
+The last line is the verdict. `PASS` needs all of: the trainer exited cleanly and logged "training completed
+successfully!", `checkpoint-2/adapter_model.safetensors` exists, at least one graded episode was saved, and at least
+one episode's text mentions `fetch_url`. `PARTIAL` means everything ran but no saved episode text mentions
+`fetch_url` (the model never tried the tool, or Halo's saved text leaves tool calls out; read
+`completions/` to tell which). `FAIL` names the stage it reached and the reason. `mean_reward` is printed for
+information only; after two updates it says nothing about learning.
+
+**The model is asked to use the tool, not forced.** With 4 tries on each of 4 prompts, a model that never calls
+`fetch_url` is possible. Halo stops the run with an error if tool calls show up as plain text for 2 rounds (its
+tool-parser watch), which is the check that the server reads this model's tool-call format.
+
+### Stopping it by hand
+
+- `Ctrl-C` in the terminal running `modal run` stops the app and its container.
+- From anywhere: `modal app list`, then `modal app stop <app id>`.
+- It also stops itself: training is cut 4 minutes before the hard limit, and Modal kills the container at 60 minutes
+  (`timeout=TIMEOUT_SECONDS` on the function). If Modal cannot start the 2 GPUs within 15 minutes, the local command
+  cancels the run before any GPU time is used.
+
+### Where outputs land
+
+On the Modal volume `halo-shop-outputs` (created on first run), mounted at `/outputs`:
+
+| Path | What |
+|---|---|
+| `halo-shop-smoke/data/train-16.jsonl` | the dataset (`python -m halo_shop build --n 16 --seed 1 --split train`) |
+| `halo-shop-smoke/checkpoints/checkpoint-2/` | the LoRA adapter after step 2 |
+| `halo-shop-smoke/checkpoints/completions/completions_0000N/*.parquet` | every episode: text, reward, advantage |
+| `halo-shop-smoke/checkpoints/run.log` | Halo's own log |
+| `halo-shop-smoke/logs/<run id>/vllm.log`, `train.log` | the two processes' full output |
+| `halo-shop-smoke/result-<run id>.json` | the verdict line's fields |
+
+Download with `modal volume get halo-shop-outputs halo-shop-smoke ./smoke-out`. A second run moves the old
+`checkpoints/` aside to `checkpoints.old-<time>`, so nothing is overwritten. The model weights are cached on a
+second volume, `halo-shop-hf-cache`, so later runs skip the 8 GB download. Delete either with `modal volume delete`.
+
+### Cost and time (smoke test)
+
+**Rate while the container runs:** 2 H100 x $0.001097/s = $0.002194/s ($7.90/hour). The container also requests
+8 CPU cores x $0.0000131/s = $0.000105/s and 64 GiB memory x $0.00000222/s = $0.000142/s, which the $7.90 leaves
+out. **Total $0.00244/s = $8.79/hour = $0.146/minute** (prices read from modal.com/pricing on Nov 27). If Modal hands
+out H200s for an `H100` request, the GPU rate is $0.001261/s each, $9.97/hour in total.
+
+Every minute below is a guess except the model size, which is measured (8.04 GB of weights, read from the Hugging
+Face API on Nov 27). None of it has been timed on Modal.
+
+| Phase | Best (min) | Worst (min) | What it rests on |
+|---|---:|---:|---|
+| Container start (loading a ~24 GB compressed image) | 2 | 6 | guess |
+| GPU and CUDA checks in both Python stacks, dataset build | 1 | 2 | guess |
+| Model download, 8.04 GB (first run only) | 1 | 5 | 1 min = 135 MB/s, 5 min = 27 MB/s; both guesses |
+| vLLM start: load weights, compile, capture CUDA graphs | 2 | 8 | guess |
+| Trainer start: imports, Ray, model load, LoRA, Halo's server checks, first weight push | 2 | 6 | guess |
+| 2 steps: 8 episodes each (at most 4 turns x 512 tokens), update, weight push | 1 | 6 | guess; one episode is capped at 300 s |
+| Save adapter, read episodes, commit volume, stop processes | 0.5 | 2 | guess |
+| **Total** | **9.5** | **35** | |
+| **Cost at $0.146/min** | **$1.39** | **$5.13** | |
+
+**Hard ceiling: $8.79** (60 minutes, Modal's kill), or $9.97 if given H200s. A run that fails early, at the CUDA
+check or vLLM start, costs about $0.50 to $2. Not counted: image building on Modal's CPU builders before the GPUs
+start. I could not confirm whether Modal bills that; at its CPU rates it would be cents, not dollars.
+
+### What the local checks do not cover
+
+Checked on the Mac, for free: both YAMLs parse through Halo's own config classes (`scripts/validate_configs_with_halo.py`);
+the dataset path is the one `modal_app.py` builds and Halo reads it as a local JSON-lines file; the registry patch
+makes a fresh Python process (as a Ray worker is) find `halo_shop`; the model's own chat template renders the
+`fetch_url` schema and a call in the `<tool_call>{json}</tool_call>` form the `hermes` parser reads (202 tokens of
+preamble; the longest correct episode is 794 tokens, far inside the window); `modal_app.py` byte-compiles and
+imports; the two image tags exist on the public registry.
+
+Not checked, because each needs the GPU machine: the image build itself (the vLLM copy, see the failure list), CUDA
+under Modal's driver, vLLM starting, Halo's startup checks against the live server (server flags, the patched-image
+identity, chat-template match, sampling log-probs), the NCCL weight push, Ray inside Modal's container, and the
+model's actual tool use.
+
+### Most likely ways it fails, most likely first
+
+1. **vLLM, copied into the trainer image, does not start.** Halo ships the trainer and vLLM as two images because
+   their torch versions conflict; Modal runs one image per container, and the weight push needs both on one machine.
+   So `modal_app.py` copies the vLLM image's Python packages into `/opt/vllm-site` and runs them from their own
+   virtual environment. Nothing in Halo does this; it is the newest and least proven part. Log: the image build stops
+   at the `import vllm` check, or `[halo-shop] STOPPED at stage cuda_probe ... vLLM stack: ...`, or
+   `stage vllm_start: the vLLM server exited (code 1) ... ImportError: lib....so` (a system library only the vLLM
+   image had). If this happens, the fallback is two containers (one per image) on Modal's private network, which
+   needs NCCL across containers and is harder.
+2. **CUDA 13 does not run on Modal's driver.** Both images are built on CUDA 13 (13.2 trainer, 13.0 vLLM). Log:
+   `STOPPED at stage cuda_probe: ... CUDA does not work in the image on this machine's driver` with
+   `unsupported display driver / cuda driver combination` or error 803. The script already retries without the
+   trainer image's forward-compatibility libraries before giving up.
+3. **The weight push between trainer and server does not connect.** Log, in `[train]` lines: a timeout around
+   "init_weight_transfer_engine" or "1/2 clients joined" after 120 s, or an `NCCL error`. Both processes use Halo's
+   same-machine NCCL settings (sockets, no InfiniBand, NVLink between the two GPUs); Modal's sandboxing is the unknown.
+4. **One of Halo's startup checks refuses the server.** The trainer exits before step 1 with a `ValueError` naming
+   the check: missing server flag, the server not reporting Halo's patched build (`VLLM_HALO_PATCHES`), chat template
+   mismatch, or the log-probs probe. Log: `stage training: the trainer exited with code 1` and the check's message.
+5. **Tool calls are not parsed, or never made.** Halo's tool-parser watch stops the run (`[train]` error naming the
+   tool parser), or the verdict is `PARTIAL`.
+6. **Ray misbehaves inside the container** (slow start, shared-memory warnings, workers dying). An
+   `Unknown environment type` error would mean the registry patch is missing, which the image build checks.
+
+### Facts checked against `vendor/halo` (and corrections)
+
+- **Model** `Qwen/Qwen3-4B-Instruct-2507`: Halo's own environmental GRPO template uses it
+  (`examples/grpo/environmental/environmental-grpo-template.yaml`). Not gated (Hugging Face API).
+- **LoRA for RL:** supported (`use_peft` in the same template; `tests/common/env_grpo_e2e.py` runs a `--peft lora` row).
+- **2 GPUs:** "The server must own GPUs that no trainer rank uses" (`human-docs/rollout-servers.md`). One for vLLM,
+  one for the trainer.
+- **Image: correction.** `public.ecr.aws/whitecircle/halo:hopper` is the trainer image only. vLLM runs from a
+  separate image, `halo:vllm-0.32.0` (`docker-compose.vllm.yml`, `Dockerfile` line 1-2). `modal_app.py` uses both,
+  pinned to this release: `:hopper-1.3.0rc2` and `:vllm-0.32.0-1.3.0rc2` (README of `vendor/halo`, "Installation").
+- **"Only tested on Qwen3-0.6B": partly wrong.** Halo's environmental GRPO end-to-end GPU test, which trains on a
+  native tool call, defaults to `Qwen/Qwen3-30B-A3B-Instruct-2507` (`tests/common/env_grpo_e2e.py` line 72); the
+  dense server tests use `Qwen/Qwen3-0.6B` (`agent-docs/contributing/README.md` lines 84-96). That 30B model uses the
+  same 2507 chat template and `hermes` parser as the 4B. Qwen3-4B-Instruct-2507 itself appears with tool calling only
+  as a documented `docker run` line (`agent-docs/infrastructure/rollout-servers.md`, "Running it"), not in a test.
+- **Registry:** confirmed (`agent-docs/training-methods/async-grpo/environments/custom.md`, "Register it"); see the
+  registry note above for why the YAML launch needs the patch, not `environment_cls`.
+- **Price:** H100 $0.001097/s confirmed on modal.com/pricing; $7.90/hour is GPUs only (see cost above).
+
+### How vLLM is set up for Qwen3 tool calls
+
+`modal_app.py` passes exactly the flags of Halo's `docker-compose.vllm.yml` (and its documented Qwen3-4B
+`docker run` line): `--weight-transfer-config '{"backend": "nccl"}' --moe-backend triton --return-tokens-as-token-ids
+--logprobs-mode processed_logprobs --enable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes`, plus
+the image's environment (`VLLM_USE_V2_MODEL_RUNNER=1`, `VLLM_ENFORCE_STRICT_TOOL_CALLING=0`, `VLLM_SERVER_DEV_MODE=1`,
+Halo's patches via `PYTHONPATH`). Checked for this model:
+
+- **Tool-call parser `hermes`: right.** Halo's table lists it for "Qwen3, the 2507 releases included", and the
+  checkpoint's own template writes calls as `<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>` (rendered
+  locally from the downloaded tokenizer files).
+- **No reasoning parser: deliberate.** This checkpoint does not think (its template has no `<think>` or
+  `enable_thinking`). Halo found that vLLM 0.32's `qwen3` reasoning parser turns this family's plain answers into
+  "reasoning" and leaves the reply empty (`agent-docs/contributing/README.md`, around line 94).
+- **No chat template override: deliberate.** Halo's `jinja-templates/qwen3/qwen3-instruct.jinja` is single-turn with
+  no tools and drops the system prompt; `qwen3-native.jinja` is Qwen3-8B's thinking template. Both would mismatch.
+  Halo checks at startup that trainer and server render the same prompt.
+- **`rollout_thinking` stays at its default (true).** Setting it false needs a template that reads `enable_thinking`,
+  which this one does not, so Halo would refuse it.
+- **Sampling: one thing to know.** The checkpoint's `generation_config.json` recommends `top_p 0.8, top_k 20`. Halo
+  ignores that and sends the YAML's values; the smoke test uses `top_p 1.0` and no `top_k` so the log-probs vLLM
+  reports stay the plain distribution. Fine for a smoke test; worth revisiting for the real run.
+- **`--moe-backend triton`** does nothing on this dense model; Halo passes it on every launch.
 
 ## What is not done
 
-- No training run, no GPU, no served model. Nothing here shows a model can learn this. It only shows the environment
-  grades fixed answers correctly.
+- No training run, no GPU, no served model. The smoke test is written and checked locally, never run; see "Smoke
+  test" for what the local checks do not cover. Nothing here shows a model can learn this.
+- `configs/train.yaml` is a draft: every field that differs from the smoke test is marked UNTESTED, and its size
+  (2,000 rows, 250 steps) and cost are not estimated.
 - `list_chars_vs_claimant_name` (0.691 on list rows, above the 0.66 cap) is not fixed. It is the shortcut most
   likely to be learned instead of checking, though it needs a model to learn the name-length statistics of the
   generator. A determined search could find a stronger name-blind rule than this one; 0.691 is the best found, not a

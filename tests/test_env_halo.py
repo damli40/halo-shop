@@ -176,6 +176,20 @@ def test_row_from_a_different_generator_fails_loudly(env):
         env.reset([row["prompt"] + " extra"], [ctx(row)])
 
 
+def test_message_list_prompt_as_the_trainer_sends_it(env):
+    """Halo's environmental.py hands reset() [{"role": "user", "content": <prompt>}], not the bare string. The
+    prompt guard must check that shape too, or it never runs during training."""
+    row = row_of("no_claim")
+    ids, steps = env.reset([[{"role": "user", "content": row["prompt"]}]], [ctx(row)])
+    obs = steps[0].observation
+    assert obs[0]["content"] == SYSTEM_PROMPT and obs[1]["content"] == row["prompt"]
+    env.cleanup(ids)
+    with pytest.raises(ValueError, match="Rebuild the dataset"):
+        env.reset([[{"role": "user", "content": row["prompt"] + " extra"}]], [ctx(row)])
+    with pytest.raises(ValueError, match="Rebuild the dataset"):  # two user turns: not a row this generator wrote
+        env.reset([[{"role": "user", "content": row["prompt"]}, {"role": "user", "content": "x"}]], [ctx(row)])
+
+
 def test_yaml_kwargs_reach_the_environment(isolated_registry):
     register()
     env = build_environment(ENV_NAME, {**ENV_CONFIG, "max_turns": 4, "max_tool_calls_per_turn": 3})
