@@ -290,7 +290,10 @@ def test_the_phrase_list_is_what_the_pages_print():
     for p in NEW_PAGE_PHRASES + NEW_URL_WORDS + [n for n, _ in sc.RATING_SITES]:
         assert p in text, p
     for t in sc.PARTNER_CLAIMS + sc.PARTNER_LINES + sc.RATING_CLAIMS:
-        assert _fragments(t) or "{" in t
+        frags = _fragments(t)
+        assert frags, t  # every template has fixed text of two or more words to look for
+        for f in frags:
+            assert f in text, (t, f)
 
 
 def test_no_training_text_contains_the_new_wording():

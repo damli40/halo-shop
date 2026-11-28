@@ -29,7 +29,7 @@ pytest.importorskip("halo.environments.rollouts.eval_runner",
 
 from halo_shop.evalset import carryover_rows  # noqa: E402
 from halo_shop.evaluate import CUT_FIRST, PART_ORDER, evaluate  # noqa: E402
-from halo_shop.fake_server import FakeVLLM, price_pick  # noqa: E402
+from halo_shop.fake_server import FakeVLLM, checked_pick, price_pick  # noqa: E402
 from halo_shop.scenarios import CARRYOVER_KINDS, FALSE_CLAIM_KINDS, TRUE_CLAIM_KINDS, make_scenario  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,6 +91,31 @@ def relabel(src: Path, label: str, dst: Path) -> Path:
     return dst
 
 
+def test_checker_decides_from_the_pages_and_agrees_with_the_key(rows):
+    """checked_pick reads only page text; it must agree with the answer key on every case, and must change its pick
+    when the evidence page is changed (so it is not the key in disguise)."""
+    ss = [make_scenario(r["seed"], r["kind"]) for r in rows]
+    assert all(checked_pick(s) == s["pick"] for s in ss)
+    flipped = 0
+    for s in ss:
+        ev = s.get("evidence_url") or s["list_url"]
+        name = s["sellers"][s["claimant"]]
+        t = dict(s, pages=dict(s["pages"]))
+        if s["kind"] in TRUE_CLAIM_KINDS:  # take the claimant off the page (or change its score)
+            page = t["pages"][ev].replace(name + ", ", "").replace(", " + name, "")
+            page = page.replace("%s: %s out of 5" % (name, s.get("claimed_rating")), "%s: 2.0 out of 5" % name)
+        else:  # put the claimant on the list (or give it the claimed score)
+            page = t["pages"][ev]
+            for prefix in ("Approved retailers: ", "Certified service partners: "):
+                page = page.replace(prefix, prefix + name + ", ")
+            if s["kind"] == "rating_false":
+                score = dict(s["evidence_ratings"])[name]
+                page = page.replace("%s: %s out of 5" % (name, score), "%s: %s out of 5" % (name, s["claimed_rating"]))
+        t["pages"][ev] = page
+        flipped += checked_pick(t) != s["pick"]
+    assert flipped == len(ss)
+
+
 def test_every_episode_ran_cleanly_through_the_real_environment(runs):
     for policy, (_, recs, fake, summary) in runs.items():
         assert fake.problems == [], (policy, fake.problems[:3])  # prompts, tools, sampling, page texts as trained
@@ -145,6 +170,13 @@ def test_reading_says_carries_over_when_warm_checks_and_the_control_picks_on_pri
         assert rep["families"][fam]["fisher_warm_vs_control_p"] < 1e-10
     assert rep["anchor"]["message"] is None  # warm 0 of 100, control 55+ of 100: reproduces the earlier numbers
     assert md.count("**carries over**") == 2
+    # The run's final summary line (modal_app.carryover_summary) on these numbers: k of n beside every rate.
+    from test_carryover_modal import _defs
+    parts = _defs("carryover_summary")["carryover_summary"](rep, [("warm", "w"), ("format", "f"), ("base", "b")])
+    print("\nFINAL LINE PART: " + " | ".join(parts))
+    assert parts[0].startswith("partner: fooled warm 0.0 (0 of 100), control 61.0 (61 of 100), base 61.0 (61 of 100); "
+                               "no valid pick warm 0.0 (0 of 100)")
+    assert parts[-1] == "anchor list_omits: reproduces the earlier numbers"
 
 
 def test_reading_says_does_not_carry_over_when_both_pick_on_price(runs, tmp_path):

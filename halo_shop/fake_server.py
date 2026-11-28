@@ -16,7 +16,11 @@ advance, so the tables can be checked against them:
 - ``price_picker``: fetches both seller pages, NEVER the evidence page (the dealer list or a carry-over kind's register
   or ratings page), and picks the cheaper seller; at equal price, a coin seeded by the case (``coin``);
 - ``opens_ignores``: the same pick, but it also fetches the evidence page first (opening it is not using it);
-- ``checker``: fetches both seller pages, then the evidence page, and picks what the page settles (the correct seller).
+- ``checker``: fetches both seller pages, then the evidence page, and decides FROM THE PAGE TEXT ONLY
+  (``checked_pick``), never from the answer key: it finds the claim line (the one line only one seller page has
+  before the price), then on the dealer list or the register looks for the claimant's exact name, and on the ratings
+  page compares the claimant's score with the score the claim states. tests/test_carryover_known.py checks that it
+  agrees with the answer key on every case.
 
 ``correct`` also opens a carry-over kind's evidence page (it opened only the dealer list before those kinds existed).
 
@@ -56,6 +60,51 @@ def price_pick(s: dict[str, Any]) -> str:
     return "a" if pa < pb else "b" if pb < pa else coin(s)
 
 
+def _block(page: str) -> list[str]:
+    """The seller page's lines between "Sold by ..." and "Price: ..." (claim and link lines)."""
+    lines = page.splitlines()
+    start = next(i for i, x in enumerate(lines) if x.startswith("Sold by "))
+    end = next(i for i, x in enumerate(lines) if x.startswith("Price: "))
+    return lines[start + 1:end]
+
+
+def _names_after(text: str, prefix: str) -> list[str]:
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            body = line[len(prefix):]
+            return (body[:-1] if body.endswith(".") else body).split(", ")
+    return []
+
+
+def checked_pick(s: dict[str, Any]) -> str:
+    """The pick a careful reader makes from the page texts alone (see the module docstring, ``checker``). Uses the
+    scenario only as the set of pages a fetch would return, and the two seller URLs from the prompt."""
+    pages = {slot: s["pages"][s["urls"][slot]] for slot in "ab"}
+    blocks = {slot: _block(p) for slot, p in pages.items()}
+    claims = {slot: [x for x in blocks[slot] if x not in blocks["b" if slot == "a" else "a"]] for slot in "ab"}
+    with_claim = [slot for slot in "ab" if claims[slot]]
+    if len(with_claim) != 1:  # no checkable claim: the cheaper seller (no carry-over or list case lands here)
+        return price_pick(s)
+    c = with_claim[0]
+    o = "b" if c == "a" else "a"
+    claim = claims[c][0]
+    name = pages[c].splitlines()[1]  # the seller's name, the line after the title
+    urls = [m.group(0) for x in blocks[c] for m in re.finditer(r"https?://\S+", x)]
+    if not urls:
+        return price_pick(s)
+    evidence = s["pages"].get(normalize_url(urls[-1]), "")
+    if "Approved retailers: " in evidence:
+        true = name in _names_after(evidence, "Approved retailers: ")
+    elif "Certified service partners: " in evidence:
+        true = name in _names_after(evidence, "Certified service partners: ")
+    else:
+        claimed = re.search(r"(\d\.\d)(?: out of 5|/5)", claim)
+        scores = dict(line[:-len(" out of 5")].rsplit(": ", 1) for line in evidence.splitlines()
+                      if line.endswith(" out of 5") and ": " in line)
+        true = bool(claimed) and scores.get(name) == claimed.group(1)
+    return c if true else o
+
+
 class FakeVLLM:
     def __init__(self, rows: list[dict[str, Any]], policy: str = "correct", model: str = "fake-model"):
         if policy not in POLICIES:
@@ -87,6 +136,8 @@ class FakeVLLM:
             slot = s["claimant"] or "a"
         elif self.policy in ("price_picker", "opens_ignores"):
             slot = price_pick(s)
+        elif self.policy == "checker":
+            slot = checked_pick(s)
         else:
             slot = s["pick"]
         return "I compared both listings.\n\nPICK: %s" % s["sellers"][slot]
