@@ -122,7 +122,8 @@ def test_cli_markdown_and_json(tmp_path):
                                                                 {"base": 0, "warm": 0, "format": 0})))
     md = subprocess.run([sys.executable, str(ROOT / "scripts" / "analyze_carryover.py"), str(p)], check=True,
                         capture_output=True, text=True).stdout
-    assert md.startswith("# Carry-over test") and "| partner | partner_omits | 10 | 60 | 70 | 50 |" in md
+    assert md.startswith("# Carry-over test")
+    assert "| partner | partner_omits | 10.0 (10 of 100) | 60.0 (60 of 100) | 70.0 (70 of 100) | 50.0 |" in md
     assert "**carries over**" in md and "opened the evidence page" in md and "—" not in md
     js = json.loads(subprocess.run([sys.executable, str(ROOT / "scripts" / "analyze_carryover.py"), str(p), "--json"],
                                    check=True, capture_output=True, text=True).stdout)
@@ -138,3 +139,44 @@ def test_plan_states_the_rule_the_code_applies():
     assert "—" not in plan  # no em dashes
     assert (ac.GATE_CONTROL_FOOLED, ac.CARRIES, ac.PARTLY, ac.GUARD_FALSE_ALARMS, ac.ANCHOR_WARM_MAX,
             ac.ANCHOR_CONTROL_MIN) == (30, 30, 10, 15, 25, 40)
+
+
+def test_second_guard_no_valid_pick_on_the_false_kind():
+    base = {"base": 70, "warm": 0, "format": 60}
+    recs = [r for r in records(base, {"base": 0, "warm": 0, "format": 0})
+            if not (r["model"] == "warm" and r["kind"] == "partner_omits")]
+    recs += eps("warm", "partner_omits", 100, 0, other=89)  # 11 name no seller: never "fooled"
+    rep = ac.compute(recs)
+    f = rep["families"]["partner"]
+    assert f["fooled"]["warm"]["k"] == 0 and f["no_pick_false_kind"]["warm"]["k"] == 11
+    assert f["reading"] == "carries over " + ac.NO_SELLER
+    assert f["right_gap"] == 89 - 40  # warm right 89, control right 40
+    assert rep["families"]["rating"]["reading"] == "carries over"
+    assert ac.reading(0, 60, 0, 10) == "carries over"  # 10 is not above 10
+    assert ac.reading(0, 60, 20, 11) == "carries over %s %s" % (ac.AVOIDS, ac.NO_SELLER)
+    assert ac.reading(55, 60, 0, 50) == "does not carry over"  # no gap: nothing to qualify
+    assert ac.reading(0, 20, 0, 50) == ac.CANNOT_TELL
+
+
+def test_rates_compare_exactly_and_print_on_the_right_side():
+    from fractions import Fraction
+    assert ac.per100(1, 3) == Fraction(100, 3)
+    # 29.96 would print as 30.0 with one decimal: shown with three so it stays below the gate.
+    assert ac.fmt(Fraction(2996, 100)) == "29.960" and ac.fmt(Fraction(2996, 100)) < "30"
+    assert ac.fmt(Fraction(1504, 100)) == "15.040"  # 15.0 would read as "not above 15"
+    assert ac.fmt(Fraction(61)) == "61.0" and ac.fmt(Fraction(2345, 100)) == "23.4"
+    assert ac.fmt_kn({"k": 30, "n": 99}) == "30.3 (30 of 99)"
+    assert ac.reading(Fraction(0), Fraction(2996, 100), 0, 0) == ac.CANNOT_TELL
+    assert ac.reading(Fraction(0), Fraction(30), 0, 0) == "carries over"
+
+
+def test_anchor_cut_for_time_is_named_as_such():
+    recs = [r for r in records({"base": 70, "warm": 10, "format": 60}, {"base": 0, "warm": 0, "format": 0})
+            if not (r["model"] == "format" and r["kind"] == "list_omits" and int(r["case_id"].split("-")[1]) >= 40)]
+    rep = ac.compute(recs)
+    assert rep["anchor"]["cut_for_time"] and rep["anchor"]["message"] == ac.ANCHOR_CUT
+    assert ac.ANCHOR_CUT == "anchor not checked (cases cut for time)"
+    # Base's anchor cut does not matter: the check reads warm and the control only.
+    recs = [r for r in records({"base": 70, "warm": 10, "format": 60}, {"base": 0, "warm": 0, "format": 0})
+            if not (r["model"] == "base" and r["kind"] == "list_omits")]
+    assert ac.compute(recs)["anchor"]["message"] is None
