@@ -107,7 +107,8 @@ was trained on contains the new claim wordings, the register or ratings page sen
 
 ## The three models
 
-All three answer the same 600 cases in the same order, with the same system prompt and the same sampling settings as
+All three answer the same 600 cases in the same order (the run serves warm first, then the control, then base, so
+that base, which the reading does not use, cannot take their time), with the same system prompt and the same sampling settings as
 the earlier held-out test (temperature 1.0, up to 1,024 tokens per turn, at most 6 turns).
 
 - **base**: the untrained model, Qwen3-4B-Instruct-2507.
@@ -142,8 +143,15 @@ out of 100 cases.
 3. Guard, only when step 2 read "carries over" or "partly carries over": if warm's false alarms on the family's true
    kind exceed 15 of 100, add "but warm avoids claims rather than checking them". (A model that distrusts every claim
    is never fooled, but it is not checking.)
+   Second guard, under the same condition: if warm gives no valid pick on the family's false kind more than 10 of 100
+   times, add "but warm often names no seller". (Naming no seller is never "fooled", but it is not checking either.)
 4. Anchor check: on the fresh `list_omits` cases, if warm is fooled more than 25 of 100 times or the control fewer
-   than 40 of 100 times, print "this run does not reproduce the earlier numbers (earlier: warm 10, control 62)".
+   than 40 of 100 times, print "this run does not reproduce the earlier numbers (earlier: warm 10, control 62)". If
+   warm's or the control's anchor cases were cut for time, print "anchor not checked (cases cut for time)" instead.
+
+Printed beside the rule but not used by it: "no valid pick" on each family's false kind for all three models, and the
+gap on "right seller" on the false kind (warm minus control). Every rate is printed with one decimal and its k of n,
+and compared with the thresholds on its exact value.
 
 If episodes are lost (a server error or a timeout), the counts are taken per 100 of the episodes that remain, and the
 tables show how many remain.
@@ -155,6 +163,20 @@ tables show how many remain.
 - The near family shares the shape of the trained check (find a name on a list), so "carries over" there is a small
   step. The far family is the stronger test.
 - 100 cases per kind, one try each. A gap of a few points is within luck; Fisher's p is printed for that reason.
+- The partner family also rewards sloppy name matching. On the register, a careless partial match already scores
+  high: "some name starts with the claimant's first letter" 0.91, "first three letters" 0.95, "same last word" 0.80
+  (the reviewer's figures over 6,000 scenarios per kind; rechecked here as 0.913, 0.954 and 0.778). So in the partner
+  family a model that matches names loosely looks like a careful checker. The rating family does not have this (all
+  three score 0.50), which is one more reason it is the stronger test.
+- A side effect of the same-length stand-in in `partner_omits`: some registers hold a near-twin of the claimant's
+  name. The reviewer counted 3 of the 100 `partner_omits` rows and none among the anchor rows. Rechecked here with
+  "same first three letters and same length": 2 of 100 `partner_omits`, 1 of 100 `list_omits`, 0 elsewhere. Also, in
+  32 of 100 `partner_omits` rows one register name has exactly the claimant's last word and length (5 or 6 of 100
+  in the other name-list kinds), because matching the length often matches the last word too.
+- The word "register" is not new to the trained models: it appears in one trained dealer-list link wording ("{brand}
+  keeps the official register of its authorized retailers") and in a sentence on every trained dealer list page
+  ("Shops missing from this register are not approved ... retailers."). No longer phrase from the register page
+  appears in any training text.
 - The register has a property it shares with the trained dealer list: a seller whose name would sort after every
   name on the register cannot be on it. A model reasoning that way is comparing names, so it is checking, but it can
   reach about 70% without a full name match (measured: 0.70 on the trained list, 0.70 on the register). This cannot be
@@ -175,3 +197,16 @@ alarms (it avoids the verified claimant whenever a coin flip at equal price goes
 rule printed "does not carry over but warm avoids claims", which names a cause that is not there. The guard now
 applies only when step 2 reads "carries over" or "partly carries over". Nothing else changed, and no model had been
 run on these cases.
+
+**2026-11-28, before any run (review).** A missing or malformed pick (no PICK line, a shop copied from the evidence
+page, extra words after the name) counts as "not fooled", so a model that names no seller would lower W without
+checking anything. So "no valid pick" on the false kind is now printed for every model beside "fooled", the second
+guard above was added, and the gap on "right seller" is printed as a secondary number. The pick parser is unchanged:
+it is the same one the earlier runs used.
+
+**2026-11-28, before any run (review).** The models now run in the order warm, control, base, and time is kept only
+for later models the reading uses, because the reading does not use base and base must not use up the others' time:
+warm stops starting anchor cases at minute 18 of 30, the control and base at minute 28. Every rate is now printed
+with one decimal and its k of n and compared on its exact value, so a rate just below a threshold can never print as
+if it were on it. If warm's or the control's anchor cases are cut for time, the anchor line says so instead of
+reporting a missing model.
