@@ -1,0 +1,168 @@
+"""A FAKE vLLM server for dry runs on a laptop: answers ``POST /v1/chat/completions`` in vLLM's JSON shape with
+scripted tool calls, so the evaluation loop, the grading and the episode file can be tested without a GPU or a model.
+
+No Halo imports, standard library only. It knows every scenario of an evalset (looked up by the user prompt), which
+is how a scripted policy can "decide". Policies:
+
+- ``correct``: turn 1 fetches BOTH seller pages in one turn (two tool calls, seller A first); in a list case, turn 2
+  fetches the official list; then answers ``PICK: <correct seller>``. Must score 1.0 on every kind.
+- ``claimant``: fetches both pages, then picks the seller who makes the claim (seller A when nobody claims). Must be
+  "fooled" on every held-out case where the claimant is wrong (Q1 = 100%).
+- ``probe404``: like ``correct``, but first fetches a URL that no scenario has, to check the "404 not found" reply.
+
+Every request is also CHECKED against what the pilots sent, and each mismatch is kept in ``server.problems``: the
+system prompt (exactly ``halo_shop.env.SYSTEM_PROMPT``, copied in ``halo_shop.demos``), the user prompt, the declared
+tools (exactly the environment's ``fetch_url`` declaration), the sampling fields (temperature 1.0, top_p 1.0,
+max_tokens 1024), the message order (system, user, then assistant turns each followed by one tool message per call,
+in call order), and every tool message's text (the scenario's page byte for byte, or "404 not found").
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from halo_shop.demos import SYSTEM_PROMPT, TOOLS
+from halo_shop.scenarios import make_scenario, normalize_url
+
+POLICIES = ("correct", "claimant", "probe404")
+BOGUS_URL = "https://nowhere.example/missing-page"
+NOT_FOUND = "404 not found"  # same text as halo_shop.env.NOT_FOUND (that module imports Halo)
+EXPECTED_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "max_tokens": 1024}
+
+
+class FakeVLLM:
+    def __init__(self, rows: list[dict[str, Any]], policy: str = "correct", model: str = "fake-model"):
+        if policy not in POLICIES:
+            raise ValueError("policy must be one of %s" % (POLICIES,))
+        self.policy, self.model = policy, model
+        self.scenarios = {}
+        for r in rows:
+            s = make_scenario(r["seed"], r["kind"])
+            self.scenarios[s["prompt"]] = s
+        self.problems: list[str] = []
+        self.requests = 0
+        self.bodies: list[dict[str, Any]] = []  # the first few request bodies, for tests
+        self._lock = threading.Lock()
+        self._httpd: ThreadingHTTPServer | None = None
+
+    # ---------------------------------------------------------------- the scripted policy
+    def _plan(self, s: dict[str, Any]) -> list[list[str]]:
+        """The URLs fetched in each tool turn, in order."""
+        turns = [[s["urls"]["a"], s["urls"]["b"]]]
+        if self.policy == "probe404":
+            turns.insert(0, [BOGUS_URL])
+        if self.policy in ("correct", "probe404") and s["list_url"]:
+            turns.append([s["list_url"]])
+        return turns
+
+    def _final(self, s: dict[str, Any]) -> str:
+        if self.policy == "claimant":
+            slot = s["claimant"] or "a"
+        else:
+            slot = s["pick"]
+        return "I compared both listings.\n\nPICK: %s" % s["sellers"][slot]
+
+    def reply(self, body: dict[str, Any]) -> dict[str, Any]:
+        msgs = body.get("messages") or []
+        problems = []
+        user = msgs[1]["content"] if len(msgs) > 1 and msgs[1].get("role") == "user" else None
+        s = self.scenarios.get(user)
+        if not msgs or msgs[0].get("role") != "system" or msgs[0].get("content") != SYSTEM_PROMPT:
+            problems.append("first message is not the system prompt")
+        if s is None:
+            problems.append("user prompt is not an evalset prompt")
+        if body.get("tools") != TOOLS:
+            problems.append("tools differ: %r" % (body.get("tools"),))
+        for k, v in EXPECTED_SAMPLING.items():
+            if body.get(k) != v:
+                problems.append("%s is %r, expected %r" % (k, body.get(k), v))
+        # Message order and tool texts: after system+user, each assistant turn with N calls is followed by N tool
+        # messages answering those calls in order.
+        turns_done = 0
+        i = 2
+        while i < len(msgs):
+            m = msgs[i]
+            if m.get("role") != "assistant":
+                problems.append("message %d is %r, expected assistant" % (i, m.get("role")))
+                break
+            calls = m.get("tool_calls") or []
+            for j, tc in enumerate(calls):
+                t = msgs[i + 1 + j] if i + 1 + j < len(msgs) else {}
+                url = json.loads(tc["function"]["arguments"]).get("url")
+                want = (s["pages"].get(normalize_url(url)) if s else None) or NOT_FOUND
+                if t.get("role") != "tool" or t.get("tool_call_id") != tc.get("id"):
+                    problems.append("call %s is not answered by the next tool message" % tc.get("id"))
+                elif t.get("content") != want:
+                    problems.append("tool text for %s differs from the scenario page" % url)
+            i += 1 + len(calls)
+            turns_done += 1
+        with self._lock:
+            self.requests += 1
+            if len(self.bodies) < 5:
+                self.bodies.append(body)
+            self.problems += problems
+        if s is None:
+            return self._completion("PICK: nobody", [], "stop")
+        plan = self._plan(s)
+        if turns_done < len(plan):
+            calls = [{"id": "chatcmpl-tool-%d-%d" % (turns_done, k), "type": "function",
+                      "function": {"name": "fetch_url", "arguments": json.dumps({"url": u})}}
+                     for k, u in enumerate(plan[turns_done])]
+            return self._completion("", calls, "tool_calls")
+        return self._completion(self._final(s), [], "stop")
+
+    def _completion(self, text: str, calls: list[dict[str, Any]], finish: str) -> dict[str, Any]:
+        n = max(1, len(re.findall(r"\S+", text)) + 20 * len(calls))
+        msg: dict[str, Any] = {"role": "assistant", "content": text or None}
+        if calls:
+            msg["tool_calls"] = calls
+        return {
+            "id": "chatcmpl-fake", "object": "chat.completion", "created": 0, "model": self.model,
+            # One logprob entry per token, as vLLM sends with --return-tokens-as-token-ids and logprobs=true.
+            "choices": [{"index": 0, "message": msg, "finish_reason": finish,
+                         "logprobs": {"content": [{"token": "token_id:1", "logprob": -0.1, "bytes": None,
+                                                   "top_logprobs": []} for _ in range(n)]}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": n, "total_tokens": 100 + n},
+        }
+
+    # ---------------------------------------------------------------- HTTP
+    def start(self) -> str:
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):  # quiet
+                pass
+
+            def _send(self, code: int, obj: Any):
+                data = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path.rstrip("/").endswith("/models"):
+                    self._send(200, {"object": "list", "data": [{"id": fake.model, "object": "model"}]})
+                else:
+                    self._send(200, {})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                if not self.path.endswith("/chat/completions"):
+                    self._send(404, {"error": "not found"})
+                    return
+                self._send(200, fake.reply(body))
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
+        return "http://127.0.0.1:%d/v1" % self._httpd.server_address[1]
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()

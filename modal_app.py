@@ -4,6 +4,14 @@
     modal run modal_app.py --config train   # the full-run draft (configs/train.yaml), UNTESTED
     modal run modal_app.py --config warm-sft     # WARM START 1/2: SFT on 400 worked examples, ONE H100, hard 25 min
     modal run modal_app.py --config pilot-warm   # WARM START 2/2: the pilot from the merged SFT model, hard 20 min
+    modal run modal_app.py --config eval-heldout # HELD-OUT TEST: base vs warm, no training, ONE H100, hard 25 min
+    modal run modal_app.py --config eval-heldout --extra-models /outputs/<folder>   # ... plus more model folders
+
+The eval-heldout run (function `eval_heldout`, at the end) builds the evalset (`python -m halo_shop evalset`), then for
+each model in turn starts vLLM on GPU 0, scores it with `python -m halo_shop eval` (Halo's own episode loop, no
+trainer), and stops vLLM: first the base model, then the warm-start folder, then any --extra-models folders (or the
+comma-separated list in the HALO_SHOP_EVAL_EXTRA_MODELS environment variable). It prints ONE final line starting
+"HALO-SHOP EVAL-HELDOUT:". See README "Held-out test".
 
 The warm-sft run (function `warm_sft`, below the RL function) builds the examples (`python -m halo_shop demos`), runs
 Halo's scripts/training/sft.py on GPU 0, merges the last adapter into the base model with
@@ -60,6 +68,14 @@ TIMEOUT_SECONDS = 60 * 60                      # HARD limit: Modal kills the con
 SFT_GPU = "H100"                               # warm-sft: ONE H100 (SFT needs no vLLM server)
 SFT_TIMEOUT_SECONDS = 25 * 60                  # HARD limit of the warm-sft function
 PILOT_WARM_TIMEOUT_SECONDS = 20 * 60           # HARD limit of the pilot-warm function (the plain pilot took 10.4 min)
+EVAL_GPU = "H100"                              # eval-heldout: ONE H100 (vLLM only; no trainer)
+EVAL_TIMEOUT_SECONDS = 25 * 60                 # HARD limit of the eval-heldout function
+EVAL_STOP_MARGIN_SECONDS = 2 * 60              # eval: start no episode this long before the hard limit (write, commit)
+EVAL_VLLM_RESERVE_SECONDS = 6 * 60             # eval: time kept for each LATER model's vLLM start (pilots: 169-262 s)
+EVAL_HELDOUT_RESERVE_SECONDS = 4 * 60          # eval: time kept for each later model's held-out cases (until measured)
+EVAL_LOST_LIMIT = 0.05                         # eval: FAIL if more than this share of a model's held-out episodes is lost
+EVAL_DIR = "/outputs/halo-shop-eval"           # eval: <EVAL_DIR>/<run id>/{evalset.jsonl, episodes.jsonl, report.md}
+EVAL_EXTRA_MODELS_ENV = "HALO_SHOP_EVAL_EXTRA_MODELS"  # eval: comma-separated extra model folders on the volume
 SFT_MERGE_MARGIN_SECONDS = 8 * 60              # warm-sft: stop SFT this long before the hard limit, to merge and save
 TRAIN_DEADLINE_MARGIN_SECONDS = 4 * 60         # stop training this long before the hard limit, to log and save
 GPU_WAIT_MINUTES = 15                          # give up (cancel, nothing billed) if no GPUs start within this
@@ -90,6 +106,9 @@ RUNS = {
     # SFT, not RL: `demos` worked examples from `python -m halo_shop demos --seed <seed>`; the YAML's dataset path must
     # end in demos-<demos>.jsonl.
     "warm-sft": {"config": "configs/warm-sft.yaml", "demos": 400, "seed": 7, "sft": True},
+    # No training and no YAML: the held-out test (python -m halo_shop evalset --seed <seed>; 2 tries per case, 16 at a
+    # time). Its scenario seeds are disjoint from every dataset above (tests/test_evalset.py).
+    "eval-heldout": {"eval": True, "seed": 11, "tries": 2, "concurrency": 16},
 }
 # Where warm-sft saves the merged model, and the file it writes there LAST (so its presence means the save finished).
 WARM_MERGED_DIR = "/outputs/halo-shop-warm/merged"
@@ -203,6 +222,7 @@ image = (
     .add_local_dir(_HERE / "halo_shop", WORKSPACE + "/halo_shop", copy=True, ignore=_IGNORE)
     .add_local_dir(_HERE / "configs", CONFIG_DIR, copy=True, ignore=_IGNORE)
     .add_local_file(_HERE / "scripts" / "patch_halo_registry.py", "/opt/halo-shop/patch_halo_registry.py", copy=True)
+    .add_local_file(_HERE / "scripts" / "analyze_eval.py", "/opt/halo-shop/analyze_eval.py", copy=True)
     .run_commands(
         "python /opt/halo-shop/patch_halo_registry.py %s/halo/environments/registry.py" % WORKSPACE,
         # The trainer, torchrun and Ray workers run with PYTHONPATH=/workspace; prove that resolves to the patched copy.
@@ -296,13 +316,13 @@ def trainer_env(base: dict, ld_path: str) -> dict:
     return env
 
 
-def vllm_env(base: dict, ld_path: str) -> dict:
+def vllm_env(base: dict, ld_path: str, gpu: str = VLLM_GPU) -> dict:
     env = dict(base)
     env.update(NCCL_ENV)
     env.update(VLLM_ENV)
     # Drop the trainer's torch/TensorRT library folders: vLLM must load its own torch's libraries.
     ld = ":".join(p for p in ld_path.split(":") if p and "dist-packages" not in p)
-    env.update({"CUDA_VISIBLE_DEVICES": VLLM_GPU, "LD_LIBRARY_PATH": ld, "HF_HOME": HF_CACHE_MOUNT,
+    env.update({"CUDA_VISIBLE_DEVICES": gpu, "LD_LIBRARY_PATH": ld, "HF_HOME": HF_CACHE_MOUNT,
                 "PATH": VLLM_VENV + "/bin:" + env.get("PATH", "")})
     env.pop("PYTHONHOME", None)
     return env
@@ -313,7 +333,7 @@ CUDA_PROBE = ("import torch; assert torch.cuda.is_available(), 'torch sees no GP
               "print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))")
 
 
-def pick_library_path(base: dict, with_vllm: bool = True) -> str:
+def pick_library_path(base: dict, with_vllm: bool = True, vllm_gpu: str = VLLM_GPU) -> str:
     """The trainer image puts CUDA's forward-compatibility libraries on LD_LIBRARY_PATH; NVIDIA's entrypoint
     normally removes them when the machine's driver is new enough. Try as-is, then without them."""
     ld = base.get("LD_LIBRARY_PATH", "")
@@ -321,7 +341,7 @@ def pick_library_path(base: dict, with_vllm: bool = True) -> str:
     errors = []
     for candidate in (ld, without_compat):
         ok = True
-        stacks = (("trainer", "python", trainer_env), ("vLLM", VLLM_PY, vllm_env))
+        stacks = (("trainer", "python", trainer_env), ("vLLM", VLLM_PY, lambda b, ld: vllm_env(b, ld, vllm_gpu)))
         for name, py, env_fn in (stacks if with_vllm else stacks[:1]):
             r = subprocess.run([py, "-c", CUDA_PROBE], env=env_fn(base, candidate), capture_output=True, text=True,
                                timeout=300)
@@ -727,9 +747,261 @@ def warm_sft(run: str, run_id: str) -> dict:
     return result
 
 
+# ---- The held-out evaluation function (ONE GPU, no trainer) ---------------------------------------------------
+def model_folder_problem(folder: str) -> str | None:
+    """None if a model folder on the volume looks servable, else a plain reason."""
+    d = Path(folder)
+    if not d.is_dir():
+        return "the model folder %s does not exist on the %s volume" % (folder, VOLUME_NAME)
+    if not (d / "config.json").exists() or not list(d.glob("*.safetensors")):
+        return "the model folder %s has no config.json or no *.safetensors" % folder
+    return None
+
+
+def eval_label(folder: str) -> str:
+    """A short label for an extra model folder: its path below /outputs, with every other character turned to '-'."""
+    rel = folder[len(VOLUME_MOUNT) + 1:] if folder.startswith(VOLUME_MOUNT + "/") else folder
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", rel).strip("-") or "extra"
+
+
+def wait_gpu_free(limit_s: float = 90.0) -> None:
+    """After a vLLM server is stopped, wait until its memory is released, so the next server can claim 85%."""
+    end = time.time() + limit_s
+    while time.time() < end:
+        try:
+            used = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                                  capture_output=True, text=True, timeout=30).stdout.split()
+            if used and max(int(u) for u in used) < 2048:
+                return
+        except Exception:
+            pass
+        time.sleep(3)
+    say("GPU memory still in use %d s after stopping vLLM; starting the next server anyway" % limit_s)
+
+
+def train_cut_time(stop_all_at: float, models_after: int, vllm_reserve_s: float, heldout_reserve_s: float) -> float:
+    """When a model must stop STARTING train-kind episodes: early enough that every later model can still start its
+    vLLM server and finish its held-out cases before ``stop_all_at``. Held-out cases are never cut this way."""
+    return stop_all_at - models_after * (vllm_reserve_s + heldout_reserve_s)
+
+
+def _pct(block: dict | None, metric: str) -> str:
+    x = (block or {}).get(metric) or {}
+    return "%.1f%% (%d/%d)" % (100 * x["rate"], x["k"], x["n"]) if x.get("n") else "-"
+
+
+@app.function(image=image, gpu=EVAL_GPU, timeout=EVAL_TIMEOUT_SECONDS, retries=0, cpu=CPU_CORES, memory=MEMORY_MIB,
+              volumes={VOLUME_MOUNT: outputs, HF_CACHE_MOUNT: hf_cache}, secrets=_secrets)
+def eval_heldout(run: str, run_id: str, extra_models: list | None = None) -> dict:
+    """Build the evalset; for each model: start vLLM on GPU 0, score it, stop vLLM. Held-out cases are never cut;
+    train-kind cases are cut first when time runs short."""
+    t0 = time.time()
+    hard_end = t0 + EVAL_TIMEOUT_SECONDS
+    stop_all_at = hard_end - EVAL_STOP_MARGIN_SECONDS
+    status = modal.Dict.from_name(STATUS_DICT_NAME, create_if_missing=True)
+    status[run_id] = "running"
+    spec = RUNS[run]
+    stage = "start"
+    procs: list[Proc] = []
+    run_dir = Path(EVAL_DIR) / run_id
+    episodes = run_dir / "episodes.jsonl"
+    models = [("base", MODEL), ("warm", WARM_MERGED_DIR)] + [(eval_label(p), p) for p in (extra_models or [])]
+    result: dict = {"run": run, "run_id": run_id, "verdict": "FAIL", "stage": stage, "episodes": str(episodes),
+                    "models": {label: {"served": served, "status": "not run"} for label, served in models}}
+    problems: list[str] = []
+    report: dict = {}
+    try:
+        stage = "gpu_check"
+        say("STAGE gpu_check (1 GPU)")
+        say("GPU: " + check_gpus(1).replace("\n", " | "))
+        stage = "image_check"
+        missing = [p for p in (WORKSPACE + "/halo", WORKSPACE + "/halo_shop", VLLM_PY, VLLM_CLI, VLLM_SITE + "/vllm",
+                               "/opt/vllm_patches/sitecustomize.py", "/opt/halo-shop/analyze_eval.py")
+                   if not os.path.exists(p)]
+        if missing:
+            raise Stop(stage, "the image lacks %s" % missing)
+        base = dict(os.environ)
+        stage = "cuda_probe"
+        say("STAGE cuda_probe (both Python stacks, GPU 0)")
+        ld_path = pick_library_path(base, vllm_gpu="0")
+        env_v = vllm_env(base, ld_path, gpu="0")
+        # The runner, the evalset builder and the report need no GPU: hide it, so no import can open a CUDA context
+        # and take memory from vLLM's 85% share.
+        env_t = {**trainer_env(base, ld_path), "CUDA_VISIBLE_DEVICES": ""}
+        # Before any vLLM start: the runner and Halo's eval code it reuses must import in the trainer stack.
+        stage = "runner_import"
+        run_checked(["python", "-c", "import halo_shop.evaluate, halo.environments.rollouts.eval_runner"], env_t,
+                    stage, "importing the evaluation runner", timeout=300)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        log_dir = run_dir / "logs"
+        log_dir.mkdir(exist_ok=True)
+
+        stage = "evalset"
+        say("STAGE evalset")
+        evalset = run_dir / "evalset.jsonl"
+        say(run_checked(["python", "-m", "halo_shop", "evalset", "--seed", str(spec["seed"]), "--out", str(evalset)],
+                        env_t, stage, "building the evalset").strip())
+
+        # Which models can run at all, decided up front so the time plan reserves time only for those.
+        stage = "model_check"
+        runnable = []
+        for label, served in models:
+            why = None
+            if label == "warm":
+                why = warm_model_problem()
+            elif served != MODEL:
+                why = model_folder_problem(served)
+            if why:
+                result["models"][label].update({"status": "missing", "reason": why})
+                problems.append("%s: %s" % (label, why))
+                say("SKIPPING %s: %s" % (label, why))
+            else:
+                runnable.append((label, served))
+
+        stage = "model_download"
+        say("STAGE model_download (%s; skipped if cached)" % MODEL)
+        run_checked(["python", "-c", "from huggingface_hub import snapshot_download; print(snapshot_download(%r))"
+                     % MODEL], env_t, stage, "downloading the model", timeout=1800)
+        hf_cache.commit()
+
+        heldout_reserve = EVAL_HELDOUT_RESERVE_SECONDS
+        for i, (label, served) in enumerate(runnable):
+            mres = result["models"][label]
+            stage = "vllm_start_" + label
+            if time.time() > stop_all_at - EVAL_VLLM_RESERVE_SECONDS / 2:
+                mres.update({"status": "no time", "reason": "too little time left to start vLLM"})
+                problems.append("%s: not run, too little time left" % label)
+                continue
+            say("STAGE %s (GPU 0, serving %s)" % (stage, served))
+            t_start = time.time()
+            vllm = Proc("vllm-" + label, [VLLM_PY, VLLM_CLI, "serve", served, *VLLM_ARGS[1:]], env_v, "/tmp",
+                        log_dir / ("vllm-%s.log" % label))
+            procs.append(vllm)
+            try:
+                wait_for_health(vllm, min(time.time() + VLLM_START_TIMEOUT_SECONDS, stop_all_at))
+            except Stop as e:
+                mres.update({"status": "vllm failed", "reason": e.reason[:600]})
+                problems.append("%s: vLLM did not start" % label)
+                say("vLLM for %s did not start: %s" % (label, e.reason[:600]))
+                vllm.stop()
+                procs.remove(vllm)
+                wait_gpu_free()
+                continue
+            mres["vllm_start_s"] = round(time.time() - t_start)
+            say("vLLM is healthy after %d s" % mres["vllm_start_s"])
+
+            stage = "eval_" + label
+            later = len(runnable) - i - 1
+            stop_train_at = train_cut_time(stop_all_at, later, EVAL_VLLM_RESERVE_SECONDS, heldout_reserve)
+            say("STAGE %s: train-kind episodes start until %.1f min, any episode until %.1f min (from container start)"
+                % (stage, (stop_train_at - t0) / 60, (stop_all_at - t0) / 60))
+            ev = Proc("eval-" + label, [
+                "python", "-m", "halo_shop", "eval", "--evalset", str(evalset), "--out", str(episodes),
+                "--label", label, "--base-url", "http://127.0.0.1:%d/v1" % VLLM_PORT, "--model", served,
+                "--tries", str(spec["tries"]), "--concurrency", str(spec["concurrency"]),
+                "--stop-train-at", "%.0f" % stop_train_at, "--stop-all-at", "%.0f" % stop_all_at],
+                env_t, WORKSPACE, log_dir / ("eval-%s.log" % label))
+            procs.append(ev)
+            while ev.p.poll() is None:
+                if vllm.p.poll() is not None:
+                    problems.append("%s: the vLLM server died during the evaluation" % label)
+                    break
+                if time.time() > stop_all_at + 60:
+                    problems.append("%s: the evaluation was still running past its stop time; stopped it" % label)
+                    break
+                time.sleep(3)
+            ev.stop()
+            procs.remove(ev)
+            summary_path = Path("%s.%s.summary.json" % (episodes, label))
+            if ev.p.returncode == 0 and summary_path.exists():
+                summ = json.loads(summary_path.read_text())
+                mres.update({"status": "done", "counts": summ["counts"], "eval_s": summ["seconds"],
+                             "reward_mismatches": len(summ["reward_mismatches"])})
+                if summ.get("heldout_seconds"):
+                    heldout_reserve = max(60.0, 1.5 * summ["heldout_seconds"])
+            else:
+                mres.update({"status": "eval failed", "reason": ev.last(15)[-600:]})
+                problems.append("%s: the evaluation exited with code %s" % (label, ev.p.returncode))
+            vllm.stop()
+            procs.remove(vllm)
+            outputs.commit()
+            wait_gpu_free()
+
+        stage = "report"
+        say("STAGE report")
+        if episodes.exists():
+            report = json.loads(run_checked(["python", "/opt/halo-shop/analyze_eval.py", str(episodes), "--json"],
+                                            env_t, stage, "analyzing the episodes"))
+            md = run_checked(["python", "/opt/halo-shop/analyze_eval.py", str(episodes)], env_t, stage,
+                             "writing the report")
+            (run_dir / "report.md").write_text(md)
+            print(md, flush=True)
+        for label, _ in models:
+            mres = result["models"][label]
+            c = mres.get("counts")
+            if not c:
+                continue
+            h = c["heldout"]
+            lost = h["errors"] + h["skipped"] + (h["planned"] - h["run"] - h["skipped"])
+            if h["skipped"]:
+                problems.append("%s: %d held-out episodes were not run (time)" % (label, h["skipped"]))
+            if lost > EVAL_LOST_LIMIT * h["planned"]:
+                problems.append("%s: %d of %d held-out episodes lost" % (label, lost, h["planned"]))
+            if mres.get("reward_mismatches"):
+                problems.append("%s: %d episodes where the environment's reward differs from grading.py"
+                                % (label, mres["reward_mismatches"]))
+        result["verdict"] = "FAIL" if problems else "PASS"
+        stage = "done"
+    except Stop as e:
+        problems.append(e.reason)
+        say("STOPPED at stage %s: %s" % (e.stage, e.reason))
+        stage = e.stage
+    except Exception as e:  # a bug in this script, not a planned stop
+        problems.append("%s: %s" % (type(e).__name__, e))
+        say("CRASHED at stage %s: %r" % (stage, e))
+    finally:
+        for p in reversed(procs):
+            p.stop()
+        elapsed = time.time() - t0
+        result.update({"stage": stage, "problems": problems, "minutes": round(elapsed / 60, 1),
+                       "est_cost_usd": estimate_cost(elapsed, gpus=1)})
+        try:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "result.json").write_text(json.dumps(result, indent=1))
+        except Exception:
+            pass
+        try:
+            outputs.commit()
+        except Exception as e:
+            say("could not commit the outputs volume: %r" % e)
+        status[run_id] = "finished"
+        parts, cuts = [], []
+        for label, _ in models:
+            mres, rep = result["models"][label], (report.get("models") or {}).get(label)
+            if not rep:
+                parts.append("%s: %s" % (label, mres["status"]))
+                continue
+            g = rep["groups"]
+            h, tr = g.get("heldout (both kinds)"), g.get("train kinds (all four)") or {}
+            parts.append("%s: held-out correct %s, fooled %s, false alarm %s; train-kind mean reward %s (pilot mix), "
+                         "list opened %s" % (label, _pct(h, "pick_correct"), _pct(h, "fooled"), _pct(h, "false_alarm"),
+                                             "%.3f" % tr["mean_reward_pilot_mix"] if "mean_reward_pilot_mix" in tr
+                                             else "-", _pct(tr, "opened_list")))
+            skipped = ((mres.get("counts") or {}).get("train") or {}).get("skipped")
+            if skipped:
+                cuts.append("%s %d of %d" % (label, skipped, mres["counts"]["train"]["planned"]))
+        print("HALO-SHOP EVAL-HELDOUT: %s | run=%s | %s | train-kind cut for time: %s | %.1f min | est $%.2f (1 GPU)%s"
+              % (result["verdict"], run_id, " | ".join(parts), ", ".join(cuts) or "none", result["minutes"],
+                 result["est_cost_usd"], "" if not problems else " | problems: " + "; ".join(problems)[:400]),
+              flush=True)
+    return result
+
+
 def _function_for(config: str):
     """(Modal function, GPU label, hard limit in seconds) for a run."""
     spec = RUNS[config]
+    if spec.get("eval"):
+        return eval_heldout, EVAL_GPU, EVAL_TIMEOUT_SECONDS
     if spec.get("sft"):
         return warm_sft, SFT_GPU, SFT_TIMEOUT_SECONDS
     if spec.get("warm"):
@@ -737,9 +1009,9 @@ def _function_for(config: str):
     return train, GPU, TIMEOUT_SECONDS
 
 
-def _local_warm_check() -> None:
+def _local_warm_check(fatal: bool = True) -> None:
     """Before asking Modal for GPUs: is warm-sft's marker on the volume? A listing error only warns (the container
-    checks again before using the GPUs)."""
+    checks again before using the GPUs). ``fatal=False`` (eval-heldout) only warns: the base model still runs."""
     rel = WARM_MERGED_DIR[len(VOLUME_MOUNT) + 1:]
     try:
         names = {Path(e.path).name for e in outputs.listdir(rel)}
@@ -750,26 +1022,48 @@ def _local_warm_check() -> None:
             print("halo-shop: could not list %s on the %s volume (%s); the container will check." % (
                 rel, VOLUME_NAME, type(e).__name__))
             return
+    if WARM_MARKER not in names and not fatal:
+        print("halo-shop: WARNING: the warm-start model is missing (%s has no %s on the %s volume). The base model "
+              "will still be scored; the verdict will be FAIL." % (rel, WARM_MARKER, VOLUME_NAME))
+        return
     if WARM_MARKER not in names:
         raise SystemExit("halo-shop: STOPPED before starting anything on Modal: the warm-start model is missing "
                          "(%s has no %s on the %s volume). Run `modal run modal_app.py --config warm-sft` first and "
                          "wait for 'HALO-SHOP WARM-SFT: PASS'. Nothing was billed." % (rel, WARM_MARKER, VOLUME_NAME))
 
 
+def _eval_extra_models(text: str) -> list[str]:
+    """Extra model folders for eval-heldout: comma-separated absolute paths on the outputs volume."""
+    folders = [f.strip().rstrip("/") for f in text.split(",") if f.strip()]
+    for f in folders:
+        if not f.startswith(VOLUME_MOUNT + "/"):
+            raise SystemExit("extra model %r must be a folder on the outputs volume (start with %s/)" % (f, VOLUME_MOUNT))
+        if f == WARM_MERGED_DIR or eval_label(f) in ("base", "warm"):
+            raise SystemExit("extra model %r is already evaluated (or its label clashes with base/warm)" % f)
+    if len({eval_label(f) for f in folders}) != len(folders):
+        raise SystemExit("two extra model folders give the same label: %s" % folders)
+    return folders
+
+
 # ---- The local command -----------------------------------------------------------------------------------------
 @app.local_entrypoint()
-def main(config: str = "smoke", gpu_wait_minutes: int = GPU_WAIT_MINUTES):
+def main(config: str = "smoke", gpu_wait_minutes: int = GPU_WAIT_MINUTES, extra_models: str = ""):
     if config not in RUNS:
         raise SystemExit("--config must be one of %s" % sorted(RUNS))
     fn, gpu_label, limit_s = _function_for(config)
+    extras = _eval_extra_models(extra_models or os.environ.get(EVAL_EXTRA_MODELS_ENV, ""))
+    if extras and not RUNS[config].get("eval"):
+        raise SystemExit("--extra-models (or %s) applies only to --config eval-heldout" % EVAL_EXTRA_MODELS_ENV)
     if RUNS[config].get("warm"):
         _local_warm_check()
+    if RUNS[config].get("eval"):
+        _local_warm_check(fatal=False)
     run_id = "%s-%s" % (config, time.strftime("%Y%m%d-%H%M%S"))
     status = modal.Dict.from_name(STATUS_DICT_NAME, create_if_missing=True)
     status[run_id] = "queued"
     print("halo-shop: starting %s (%s) on %s, hard limit %d min. Ctrl-C stops it." % (
         run_id, RUNS[config]["config"], gpu_label, limit_s // 60))
-    call = fn.spawn(config, run_id)
+    call = fn.spawn(config, run_id, extras) if RUNS[config].get("eval") else fn.spawn(config, run_id)
     waited_until = time.time() + gpu_wait_minutes * 60
     result = None
     while result is None:

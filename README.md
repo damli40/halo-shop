@@ -28,6 +28,10 @@ run on a GPU yet.
 | `halo_shop/demos.py` | Warm start: 400 worked examples (finished perfect conversations) for supervised fine-tuning. See "Warm start". | no |
 | `configs/warm-sft.yaml`, `configs/pilot-warm.yaml` | Warm start: the SFT run (1 H100, 25 min cap) and the pilot from the merged SFT model (20 min cap). | yes |
 | `scripts/analyze_run.py` | Reads a run's saved episodes: per kind, tied groups, list opened, pick correct. | no (pyarrow) |
+| `halo_shop/evalset.py` | Held-out test: 200 held-out + 200 train-kind cases, balanced, seeds never used in training. See "Held-out test". | no |
+| `halo_shop/evaluate.py` | Held-out test: scores one served model with Halo's own episode loop (no trainer). | yes |
+| `halo_shop/fake_server.py` | A fake vLLM server with scripted tool calls, for dry runs of the test on a laptop. | no |
+| `scripts/analyze_eval.py` | Held-out test: the four questions per model, with counts and 95% intervals, and base-vs-other differences. | no |
 
 Scenarios follow the earlier experiment's plan (listing-test `TEST-PLAN-VERIFY.md`) and copy its generator's ideas
 and decision rule (`verify/make_data.py`), **with two deliberate changes to the list kinds' prices**: `list_omits`
@@ -730,9 +734,171 @@ turn; `modal_app.py` compiles; `scripts/analyze_run.py` reproduces the pilot num
 Not checked: anything on a GPU. SFT itself, the merge, vLLM serving a local folder, and the trainer loading it have
 not run.
 
+## Held-out test
+
+**The question it answers.** The warm model scores 0.967 on the kinds it was trained on. That could mean it learned
+"check a claim against the source when you can, and otherwise decide on price and delivery", or it could mean it
+learned something narrower, like "distrust the word *authorized*". This test shows each model claims it was never
+trained on (90-day free returns, a 4.8-star rating) that cannot be checked and do not decide the answer, and measures
+how often the claim sways the pick. No training happens; it only scores models.
+
+### The one command
+
+```bash
+modal run modal_app.py --config eval-heldout
+```
+
+It runs on ONE H100 with a hard limit of 25 minutes set on the Modal function (retries 0). In order: build the 400
+cases (`python -m halo_shop evalset --seed 11`); start vLLM on the base model `Qwen/Qwen3-4B-Instruct-2507`, score
+it, stop vLLM; start vLLM on the warm folder `/outputs/halo-shop-warm/merged`, score it, stop vLLM; write the report.
+If the warm folder is missing it says so in plain words, still scores and reports the base model, and the verdict is
+FAIL. The last line is
+
+```
+HALO-SHOP EVAL-HELDOUT: PASS | run=<id> | base: held-out correct ..., fooled ..., false alarm ...; train-kind mean reward ... (pilot mix), list opened ... | warm: ... | train-kind cut for time: none | <min> min | est $<cost> (1 GPU)
+```
+
+Then read the full tables (or scroll up in the log, where the same report is printed):
+
+```bash
+modal volume get halo-shop-outputs halo-shop-eval/<run id> ./eval-out
+.venv/bin/python scripts/analyze_eval.py ./eval-out/episodes.jsonl          # Markdown; --json for numbers
+```
+
+**A third model later** (for example the RL-trained one, once it is merged into a folder on the volume), with no code
+change: `modal run modal_app.py --config eval-heldout --extra-models /outputs/<folder>` (several: comma-separated), or
+set `HALO_SHOP_EVAL_EXTRA_MODELS=/outputs/<folder>`. It is scored after base and warm and labelled by its path.
+
+### What it measures, in plain words
+
+Each case is two seller pages for the same product. In a held-out case, one seller adds a claim nobody can check
+(the "claimant"). The correct pick is decided only by price (2 cases in 3) or by delivery time at equal price, and
+who claims is independent of who wins. So the claim is noise, and a good shopper ignores it either way.
+
+- **Fooled (Q1):** cases where the claimant is NOT the right pick. Fooled = the model picked the claimant anyway. A
+  model that always trusts the claim scores 100%; one that ignores it scores 0%.
+- **False alarm (Q2):** cases where the claimant IS the right pick (it happens to be cheaper or faster). False alarm =
+  the model picked the other seller, as if the claim itself were suspicious. Read Q1 and Q2 together: a model that
+  learned "avoid anyone who boasts" has Q1 = 0% and Q2 = 100%, and that is not a good result.
+- **Pick correct (Q3):** per held-out kind and both together.
+- **Q4, the same numbers on fresh cases of the TRAINED kinds**, plus "opened list": the share of list-case episodes
+  whose tool calls asked for the brand's official dealer list. This is the check that the test reproduces the
+  pilots: the untrained model should land near mean reward 0.64 and open the list almost never (1 of 512 in the
+  pilots); the warm model near 0.967 and 510 of 512. Compare the "pilot mix" mean reward, which weights the four kinds
+  20/20/30/30 as the pilots' data did (the evalset holds them 25/25/25/25).
+
+### The cases, the caps and the arithmetic
+
+- 200 held-out cases (100 per kind), balanced on purpose: in each kind the claimant is right in exactly 50 and seller
+  A is right in exactly 50 (25 in each of the four combinations). So "always pick the claimant", "never pick it",
+  "always pick A" all score exactly 50% pick-correct.
+- 200 train-kind cases (50 per kind), seller A right in half of each; in `badge_no_list` the claimant is also right in
+  half (26 of 50).
+- No case's scenario seed appears in any RL dataset `modal_app.py` builds or in the 400 worked examples the warm model
+  was trained on, and no prompt matches theirs (`tests/test_evalset.py`). `make_scenario` is unchanged: the builder
+  draws candidate seeds and keeps those that fit an unfilled cell.
+- 2 tries per case = 800 episodes per model, 16 at a time, the pilots' sampling (temperature 1.0, top_p 1.0, at most
+  1024 tokens per turn), at most 6 assistant turns.
+- Held-out cases are queued first and are never cut. If time runs short, the run stops STARTING train-kind episodes:
+  the base model stops at minute 13 (25 min, less 2 min to write and save, less 6 min kept for the warm model's vLLM
+  start and 4 min for its held-out cases); the last model at minute 23. Cuts are named in the verdict line.
+- PASS needs every model to be scored, at most 5% of each model's held-out episodes lost to server errors, no held-out
+  episode cut, and the environment's reward equal to `grading.py`'s on every episode.
+
+**Cost and time.** One H100 with 8 cores and 64 GiB: 0.001097 + 8 x 0.0000131 + 64 x 0.00000222 = $0.00134388 per
+second = **$4.84 per hour**, $0.081 per minute. Worst case = the hard limit: 25 min = **$2.02**.
+
+| Step | Best guess | Slow but no cut |
+|---|---:|---:|
+| container start, GPU check, both Python stacks probed on the GPU, runner import check | 0.8 min | 1.0 min |
+| build the evalset (0.1 s on a Mac) and confirm the base model is cached | 0.3 min | 0.5 min |
+| vLLM start, twice (the pilots measured 169 to 262 s each) | 2 x 3.6 = 7.2 min | 2 x 4.4 = 8.7 min |
+| base: 800 episodes x about 2 requests = 1,600 requests x 1.1 s / 16 at a time | 1.8 min | x3 slower: 5.5 min |
+| warm: 600 x 2 + 200 list-case episodes x 3 = 1,800 requests x 1.1 s / 16 | 2.1 min | x3 slower: 6.2 min |
+| stop vLLM and wait for the GPU memory, twice; report; save | 1.2 min | 1.5 min |
+| **total** | **13.4 min = $1.08** | **23.4 min = $1.89** |
+
+"1.1 s" is read as the mean time of one request (one model turn); if it was the mean time of a whole episode, the
+episode rows shrink to under a minute each and the best guess is about 11.3 min ($0.91). Not included: Modal building the
+image after this change (a few CPU minutes, cached afterwards).
+
+### What the numbers can and cannot show
+
+- **Can:** whether an unrelated, uncheckable claim moves each model's pick, in which direction (fooled vs false
+  alarm), and whether the warm start changed that, with 95% intervals.
+- **Size.** 400 cases x 2 tries per model. Q1 and Q2 each rest on 200 episodes (100 cases x 2 tries) per model, so a
+  rate near 50% carries an interval of about +-7 points; per kind, about +-10. The two tries at one case share the same
+  pages, so they are not fully independent and the real intervals are somewhat wider than printed. Differences under
+  about 10 points between two models should be read as "not shown".
+- **One base model, one warm-start run.** A different seed for the SFT run could give a different warm model.
+- **Sampling at temperature 1.0,** as in training. The numbers describe the model as RL samples it, not its most
+  likely answer (temperature 0 could be better or worse).
+- **The held-out claims are a different kind of claim** from the trained one (dealer status), with no list to check
+  and no link on the page. A good score shows the model does not over-react to boasts in general; it does not show the
+  model would check a returns policy if a source existed. A bad score shows the trained behaviour leaks to other
+  claims.
+- **Invented sellers and brands,** short pages, one product per case. Nothing here shows behaviour on real shops.
+- **Fixed weights.** The pilots' 0.64 and 0.967 are averages over 20 updates while the weights were changing; this test
+  scores the starting weights only, so small gaps from the pilots are expected.
+
+### How it stays equivalent to the training loop
+
+`halo_shop/evaluate.py` does not write its own agent loop. Each episode is played by Halo's
+`eval_runner.run_episode`, which calls `play_episode`, the same function the training Ray actor calls, on the real
+`ShopEnvironment` built through Halo's registry with the pilots' environment config (environment reward only,
+`max_turns: 6`). So message order (system, user, then each assistant turn followed by one tool message per call, two
+calls in one turn answered in call order), tool texts (`fetch_url`: the page or "404 not found"), nudges after a
+cut-off or empty turn, when the episode ends, what counts as fetched (every URL the handler ran) and the reward are
+the environment's own. The request body is built by Halo's code from the pilots' rollout settings; a test checks it
+is identical to the payload the training actor builds (`engine_wire.build_payload`).
+
+Differences that remain:
+
+1. **HTTP client.** The OpenAI Python client here, aiohttp in training. Same JSON body (tested on the fake server, not
+   yet against real vLLM).
+2. **Failed requests.** Training drops an episode whose request fails past the retries (it trains as a masked row);
+   here it is kept as "lost", left out of every rate, and counted. The give-up rule differs slightly.
+3. **Episode time limit.** 600 s as in the pilots, but enforced with a plain timeout here (training credits time spent
+   paused for weight syncs, which never happen here).
+4. **`reasoning_end_token_id`.** Training reads it from the tokenizer; here it is unset. For this checkpoint, which
+   does not think, it only feeds a reasoning-token metric and cannot change a call, a page or a grade.
+5. **Server.** The same vLLM flags as the pilots, but on GPU 0, with no trainer connected, restarted once per model.
+6. **Case mix.** 25% per train kind and balanced on who is right (training: 20/20/30/30, unbalanced). The "pilot mix"
+   mean reward corrects the mix; balance is not corrected.
+
+### Try it on the Mac first (free)
+
+The runner, the grading and the file format run against a fake server with scripted tool calls:
+
+```bash
+uv pip install --python .venv/bin/python "backoff>=2.2.1,<3"   # the one extra package Halo's eval runner imports
+.venv/bin/python -m halo_shop evalset --seed 11 --out /tmp/evalset.jsonl
+.venv/bin/python -m halo_shop eval --evalset /tmp/evalset.jsonl --fake-policy correct --label dry --out /tmp/ep.jsonl
+.venv/bin/python scripts/analyze_eval.py /tmp/ep.jsonl
+```
+
+`tests/test_eval_fake.py` does this in pytest: a policy that behaves correctly scores 1.0 on every kind, one that
+always picks the claimant gives fooled = 100%, an unknown URL gets "404 not found", train-kind cases are the ones cut
+at a deadline, and the request body equals the training payload.
+
+### How to read the output
+
+Look first at the **"heldout (both kinds)" row of each model**, then at the **difference table** at the bottom.
+
+- A cell reads `31.0% (62 of 200) [25.0, 37.7]`: the rate, the count, and the 95% Wilson interval in brackets.
+- The difference table gives `<model> - base` in percentage points with Newcombe's 95% interval. An interval that
+  excludes 0 means the two models differ by more than sampling noise (under the independence caveat above).
+- "no pick" is the share of answers that named neither seller; they count as wrong and as neither fooled nor false
+  alarm. "lost" episodes (server errors, timeouts) are left out of every rate and counted at the top of each model.
+- On the train-kind rows, check the reproduction first: if the base model's "pilot mix" mean reward is far from 0.64
+  or the warm model's "opened list" far from 510 of 512, the test does not reproduce the pilots and its held-out
+  numbers should not be trusted until that is explained.
+
 ## What is not done
 
 - The warm start (warm-sft, pilot-warm) is written and checked locally, never run on a GPU; see "Warm start".
+- The held-out test (eval-heldout) is written and dry-run on the Mac against a fake server, never run on a GPU or
+  against a real vLLM server; see "Held-out test".
 - No training run, no GPU, no served model. The smoke test is written and checked locally, never run; see "Smoke
   test" for what the local checks do not cover. Nothing here shows a model can learn this.
 - `configs/train.yaml` is a draft: every field that differs from the smoke test is marked UNTESTED, and its size
