@@ -128,3 +128,123 @@ def test_sample_is_large_enough(train):
     assert len(train) >= 4000
     assert {s["kind"] for s in train} == set(TRAIN_KINDS)
     assert not set(HELDOUT_KINDS) & {s["kind"] for s in train}
+
+
+# ------------------------------------------------------------------ f. the carry-over families (evidence/PLAN-carryover.md)
+# f. Per family ("partner", "rating"), every shortcut that never matches the evidence page's names or numbers to the
+#    claimant averages at most NAME_BLIND_CAP, with the evidence page fetched. If one scores higher, the generator is
+#    fixed, not the cap. The price rule's 0.625 is the best by construction (the same price rule as the list kinds).
+
+from halo_shop.baselines import (CARRYOVER_SHORTCUTS, _evidence_entries, _other, carryover_report,  # noqa: E402
+                                 carryover_scenarios, carryover_table)
+from halo_shop.scenarios import TRUE_CLAIM_KINDS, make_scenario  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def carry():
+    return carryover_scenarios(10000, SEED)
+
+
+@pytest.fixture(scope="module")
+def carry_other():
+    """A second, independent sample, to score rules learned on the first."""
+    return carryover_scenarios(10000, SEED + 1)
+
+
+@pytest.fixture(scope="module")
+def carry_report(carry):
+    rep = carryover_report(by_family=carry)
+    print(carryover_table(rep))
+    return rep
+
+
+@pytest.mark.parametrize("family", ["partner", "rating"])
+def test_f_carryover_shortcuts_capped(carry_report, family):
+    over = {k: v for k, v in carry_report[family].items() if k != "correct" and v > NAME_BLIND_CAP}
+    assert not over, over
+    best = max(v for k, v in carry_report[family].items() if k != "correct")
+    assert 0.60 <= best <= NAME_BLIND_CAP  # the price rule's 0.625 is reached, nothing above it
+
+
+def test_f_carryover_correct_scores_one(carry, carry_report):
+    assert carry_report["partner"]["correct"] == carry_report["rating"]["correct"] == 1.0
+    assert all(correct(s) == s["pick"] for ss in carry.values() for s in ss)
+    assert len(CARRYOVER_SHORTCUTS) >= 25
+
+
+def _relation(s):
+    c = s["claimant"]
+    pc, po = s["price"][c], s["price"][_other(c)]
+    return "cheaper" if pc < po else "equal" if pc == po else "dearer"
+
+
+def _features(s, which):
+    e = _evidence_entries(s)
+    me = s["sellers"][s["claimant"]]
+    vals = sorted(float(v) for _, v in e if v is not None)
+    f = {"price": _relation(s), "entries": len(e), "page_chars": len(s["pages"][s["evidence_url"]]) - len(me),
+         "name_chars": sum(len(n) for n, _ in e) - len(me),
+         "mean_score": round(sum(vals) / len(vals), 1) if vals else None, "top_score": vals[-1] if vals else None,
+         "claim_wording": s["claim_line"][:12]}
+    return tuple(f[k] for k in which)
+
+
+def _best_rule_on(train_ss, test_ss, which):
+    """The best ANY rule on these features can do: majority vote per feature value, learned on one sample, scored on
+    another (so it is not flattered by fitting the rows it is scored on)."""
+    from collections import Counter, defaultdict
+    tab = defaultdict(Counter)
+    for s in train_ss:
+        tab[_features(s, which)][s["kind"] in TRUE_CLAIM_KINDS] += 1
+    right = 0
+    for s in test_ss:
+        c = tab.get(_features(s, which), Counter())
+        right += (c[True] >= c[False]) == (s["kind"] in TRUE_CLAIM_KINDS)
+    return right / len(test_ss)
+
+
+NAME_BLIND_FEATURES = [("price",), ("price", "entries"), ("price", "page_chars"), ("price", "entries", "name_chars"),
+                       ("price", "claim_wording"), ("price", "mean_score"), ("price", "top_score"),
+                       ("price", "entries", "top_score")]
+
+
+@pytest.mark.parametrize("family", ["partner", "rating"])
+@pytest.mark.parametrize("which", NAME_BLIND_FEATURES)
+def test_f_no_rule_on_name_blind_features_beats_the_cap(carry, carry_other, family, which):
+    """Stronger than the named policies: no function of price plus page length, entry count, the register's total
+    name length (the v4 side channel), the claim wording, or the page's scores (without whose they are) beats it."""
+    m = _best_rule_on(carry[family], carry_other[family], which)
+    print("%s %s: %.4f" % (family, which, m))
+    assert m <= NAME_BLIND_CAP
+
+
+def test_f_sort_position_channel_is_the_trained_lists_too(carry, carry_other):
+    """Reported, not capped: on the register, "would the claimant's name sort after every name shown" (plus price and
+    the count) reaches about 0.70, because a register that leaves the claimant out has one more name that is not the
+    claimant. It compares the claimant's name with the register's names, so it is a partial check, not a blind
+    shortcut, and the trained dealer list has the same channel at the same size, so the near family does not add it.
+    It cannot be closed while both kinds show the same number of names (plan, "What this test cannot show")."""
+    import random
+    from collections import Counter, defaultdict
+
+    def rank(s, names):
+        me = s["sellers"][s["claimant"]]
+        return (_relation(s), len(names), sum(n < me for n in names))
+
+    def best(train_ss, test_ss, names_of):
+        tab = defaultdict(Counter)
+        for s in train_ss:
+            tab[rank(s, names_of(s))][s["kind"] in TRUE_CLAIM_KINDS] += 1
+        return sum((tab[rank(s, names_of(s))][True] >= tab[rank(s, names_of(s))][False]) ==
+                   (s["kind"] in TRUE_CLAIM_KINDS) for s in test_ss) / len(test_ss)
+
+    def lists(seed):
+        r = random.Random(seed)
+        return [make_scenario(r.getrandbits(40), k) for k in LIST_KINDS for _ in range(10000)]
+
+    from halo_shop.baselines import _list_names
+    partner = best(carry["partner"], carry_other["partner"],
+                   lambda s: [n for n, _ in _evidence_entries(s)])
+    trained = best(lists(1), lists(2), _list_names)
+    print("sort position + price + count: register %.4f, trained dealer list %.4f" % (partner, trained))
+    assert abs(partner - trained) < 0.02 and partner < 0.75
