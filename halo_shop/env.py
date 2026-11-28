@@ -24,7 +24,7 @@ from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolParameter
 
 from halo_shop.grading import fetched_list, grade, picked_slot
-from halo_shop.scenarios import ALL_KINDS, correct_seller, make_scenario, page_for
+from halo_shop.scenarios import SCENARIO_KINDS, correct_seller, make_scenario, page_for
 
 ENV_NAME = "halo_shop"
 SCENARIO_KEY = "halo_shop_scenario"
@@ -112,7 +112,9 @@ class ShopEnvironment(NativeToolUseEnvironment):
             raise ValueError(
                 "halo_shop row is missing %s in its context. Add them to the training script's context_fields "
                 "(context_fields: [seed, kind])." % missing)
-        if ctx["kind"] not in ALL_KINDS:
+        # SCENARIO_KINDS = the train and held-out kinds plus the demos-only no_claim_guide, so the control worked
+        # examples (halo_shop/demos.py --set format) replay here too. No RL dataset or evalset emits that kind.
+        if ctx["kind"] not in SCENARIO_KINDS:
             raise ValueError("halo_shop row has unknown kind %r" % (ctx["kind"],))
         scenario = make_scenario(int(ctx["seed"]), str(ctx["kind"]))
         # Refuse a row the generator no longer reproduces (the dataset was built by a different generator version):

@@ -9,8 +9,10 @@ The model can open pages with one tool, `fetch_url`. Sometimes one seller says i
 the brand's official dealer list. The model is rewarded for recommending the right seller, and in those cases for
 actually opening the list to check the claim.
 
-This is the CPU-tested environment plus a ready-to-approve Modal smoke test (see "Smoke test" below). Nothing has
-run on a GPU yet.
+This is the CPU-tested environment plus its Modal runs. Six have run on a GPU and passed: the smoke test, the two
+pilots (plain, hint), the warm start (warm-sft, pilot-warm) and the held-out test (eval-heldout; results in
+`evidence/eval-heldout-20261128-014417/`). The control arm (format-sft, eval-format) is written and checked locally,
+not yet run; see "Control arm".
 
 ## What is in it
 
@@ -31,7 +33,9 @@ run on a GPU yet.
 | `halo_shop/evalset.py` | Held-out test: 200 held-out + 200 train-kind cases, balanced, seeds never used in training. See "Held-out test". | no |
 | `halo_shop/evaluate.py` | Held-out test: scores one served model with Halo's own episode loop (no trainer). | yes |
 | `halo_shop/fake_server.py` | A fake vLLM server with scripted tool calls, for dry runs of the test on a laptop. | no |
-| `scripts/analyze_eval.py` | Held-out test: the four questions per model, with counts and 95% intervals, and base-vs-other differences. | no |
+| `scripts/analyze_eval.py` | Held-out test: the four questions per model, with counts and 95% intervals, and base-vs-other differences. Several episode files side by side, Fisher's exact test, the control arm's reading. | no |
+| `configs/format-sft.yaml` | Control arm: the warm-start SFT config on claim-free examples (1 H100, 12 min cap). See "Control arm". | yes |
+| `scripts/compare_demo_sets.py` | Control arm: the verify and control examples side by side (count, pages, tokens, answer length). | no (Halo for tokens) |
 
 Scenarios follow the earlier experiment's plan (listing-test `TEST-PLAN-VERIFY.md`) and copy its generator's ideas
 and decision rule (`verify/make_data.py`), **with two deliberate changes to the list kinds' prices**: `list_omits`
@@ -894,13 +898,163 @@ Look first at the **"heldout (both kinds)" row of each model**, then at the **di
   or the warm model's "opened list" far from 510 of 512, the test does not reproduce the pilots and its held-out
   numbers should not be trusted until that is explained.
 
+## Control arm
+
+**The question it answers.** On the held-out kinds the base model picks the claiming seller when it is the wrong one
+75 times in 200 (37.5%); the warm model 2 times in 200 (1.0%). That drop could come from the claim-bearing examples
+(the model learned to check claims, and to set aside claims it cannot check), or from fine-tuning on ANY shopping
+transcripts of this shape: open both pages, compare price and delivery, answer in one short paragraph. The control
+arm tells the two apart. It fine-tunes the same base model in the same way on 400 examples that contain no seller
+claim at all, then runs the same held-out test on it. It mirrors the earlier study's `format-ft` arm (listing-test
+`TEST-PLAN-VERIFY.md`, "Arms"; its FORMAT set in `verify/make_data.py`).
+
+### The two commands, in this order
+
+```bash
+modal run modal_app.py --config format-sft    # 1. SFT on 400 claim-free examples, ONE H100, hard limit 12 min
+modal run modal_app.py --config eval-format   # 2. held-out test of that model only, ONE H100, hard limit 15 min
+```
+
+1. **format-sft** is warm-sft's function logic (the same code path, `_sft_run`) with three differences: it writes the
+   control examples (`python -m halo_shop demos --set format --n 400 --seed 17`), it reads `configs/format-sft.yaml`
+   (every field equal to `configs/warm-sft.yaml` except the data path and the output folder; a test checks this), and
+   it saves the merged model to `/outputs/halo-shop-format/merged` with its own marker file,
+   `halo-shop-format-sft.json`, written last. It never touches the warm model's folder. It proves the control model
+   was trained exactly as the warm model was, on different examples. Final line:
+   `HALO-SHOP FORMAT-SFT: PASS | ... | steps=50 | loss <first> -> <last> | ... | <min> | est $<cost> (1 GPU)`.
+2. **eval-format** is eval-heldout's function logic (`_eval_run`) on ONE model: the control folder, labelled `format`.
+   Same evalset (builder seed 11, and the run refuses to score unless the 400 case ids hash to the ones eval-heldout
+   scored), same sampling (temperature 1.0), 2 tries per case, 16 at a time. Episodes go to their own folder,
+   `halo-shop-eval/<run id>/`. If the control model is missing it stops before asking Modal for a GPU, and again inside
+   the container before any download or vLLM start, with a plain message. It proves how often the control model is
+   fooled, on the very cases the base and warm models saw. Final line:
+   `HALO-SHOP EVAL-FORMAT: PASS | run=<id> | format: held-out correct <x>% (<k>/400), fooled <x>% (<k>/200), false alarm <x>% (<k>/200); ... | <min> min | est $<cost> (1 GPU)`.
+
+Then the three-way table (base and warm from the committed evidence, format from the new run):
+
+```bash
+modal volume get halo-shop-outputs halo-shop-eval/<eval-format run id> ./eval-format-out
+.venv/bin/python scripts/analyze_eval.py evidence/eval-heldout-20261128-014417/episodes.jsonl \
+    ./eval-format-out/episodes.jsonl
+```
+
+Look first at the "Side by side" table, then the two lines starting "Fisher's exact test", then the bold "Reading"
+line. The difference tables `warm - format` and `format - base` are at the bottom.
+
+### The control examples, against the warm start's
+
+Each "extra-page" example (160, kind `no_claim_guide`): no claim; both seller pages carry one line linking the brand's
+care and setup guide; the assistant opens both seller pages in one turn, then the guide in a second turn, then
+answers. Each "plain" example (240, kind `no_claim`, the same kind the warm set uses): both pages, then the answer. The
+pick is decided on price (2 in 3) or on delivery at equal price; seller A is right in exactly half of each kind. The
+answer comes from the same writer as the warm set's no-claim answers (one price or delivery sentence, then the PICK
+line) and never mentions the guide. Guide page example:
+
+> Radex care and setup guide / How to look after your Radex Ridgeline 45L Hiking Backpack. / Read the quick-start
+> sheet in the box before first use. / Wipe the outside with a soft damp cloth; avoid abrasive cleaners. / Keep the
+> model number from the label for any warranty question.
+
+Matched, from `scripts/compare_demo_sets.py` (tokens through Halo's own SFT renderer and the model's tokenizer):
+
+| | verify (warm-sft) | format (control) |
+|---|---|---|
+| examples | 400 | 400 |
+| third page fetched | 160 (40%) | 160 (40%) |
+| tool calls per example (mean) | 2.40 | 2.40 |
+| characters per example (mean, max) | 1414, 1940 | 1315, 1770 |
+| tokens per example (mean, max) | 673, 837 | 658, 812 |
+| assistant tokens trained on (all rows, one epoch) | 55,450 (138.6 per row) | 49,862 (124.7 per row) |
+| final answer tokens (mean, max) | 49.5, 73 | 36.4, 47 |
+| final answer words before the PICK line (min, median, max) | 7, 25, 39 | 7, 9, 18 |
+| final answer sentences (count: rows) | 1: 170, 2: 212, 3: 18 | 1: 400 |
+
+(The 55,450 matches warm-sft's own log: 110,900 trained tokens over its 2 epochs.)
+
+**Mismatch, stated plainly.** The control's answers are about half as long: one sentence, median 9 words, against
+1 to 3 sentences, median 25 words, in the warm set. That is by construction: the warm set's extra sentences are the
+ones about claims ("X's official list does not include it"), and the control has no claims to talk about. So the
+control trains on 10% fewer assistant tokens (49,862 against 55,450 per epoch), all of the gap in the final answers.
+Everything else lines up within 7%: example count, share fetching a third page, tool calls, characters and tokens per
+example. What this means for reading: if the result is "the drop belongs to the claim-bearing examples", one
+remaining explanation is that the warm model learned to write longer answers, not to weigh claims. The episodes
+record every answer, so answer length per model can be checked afterwards; it is not part of the verdict.
+
+Checked by `tests/test_control_demos.py`: no control example contains claim wording (the earlier study's
+`CLAIM_WORDS` plus this repo's dealer-list, returns and star-rating wording) in any page, tool result, prompt or
+answer, and that check fires on every claim and list line the generator can write, so it cannot pass by matching
+nothing; each example replays through `ShopEnvironment` with byte-identical tool results and reward 1.0; no scenario
+seed or prompt is shared with the verify examples, the evalset or any dataset in `modal_app.RUNS`; the guide kind is
+in no RL dataset, train mix or held-out mix; `make_scenario` output for every existing (seed, kind) and the verify
+demos file are byte-identical to before (hashes taken before the change).
+
+### Hard caps on time and money
+
+Both runs: one H100, 8 CPU cores, 64 GiB, retries 0, the limit set on the Modal function itself. Per second:
+0.001097 + 8 x 0.0000131 + 64 x 0.00000222 = $0.00134388, so **$4.84 per hour**.
+
+| Run | Hard limit | Worst case (limit x $4.84/h) | Best guess | Why that guess |
+|---|---:|---:|---:|---|
+| format-sft | 12 min | 12/60 x 4.84 = **$0.97** | about 3 min, $0.24 | warm-sft, same code and size: 2.9 min, $0.23 |
+| eval-format | 15 min | 15/60 x 4.84 = **$1.21** | about 5 min, $0.40 | eval-heldout: 2 models in 7.9 min ($0.63); 1 vLLM start (~150 s) + 800 episodes |
+
+Both together cannot cost more than **$2.18**. Internal stop points: format-sft stops SFT 5 minutes before its limit
+(at minute 7), leaving 5 minutes to merge and save. The merge was not timed on its own in warm-sft, but that whole
+run, container start and merge included, took 2.9 minutes (SFT itself 80 seconds). The merge gets the time left
+minus 90 seconds. eval-format starts no episode in its last 2 minutes (minute 13).
+
+### How to read the three-way table, fixed before the run
+
+The number that decides it is the **fooled rate on the held-out kinds**, both together (200 episodes per model). Two
+comparisons, each counted only when the gap is at least 15 points AND Fisher's exact test (two-sided) gives
+p < 0.05, the earlier study's thresholds ("Primary 1"):
+
+- **warm vs format**: is the warm model fooled clearly less than the control?
+- **format vs base**: is the control fooled clearly less than the untouched model?
+
+| warm clearly below format | format clearly below base | reading |
+|---|---|---|
+| yes | no | **the drop belongs to the claim-bearing examples**: the control stays near (or above) the base model |
+| no | yes | **the drop comes from fine-tuning on price-decided transcripts in general**: the control drops like the warm model |
+| yes | yes | **both**: the format alone lowers it, and the claim examples lower it clearly further |
+| no | no | **no clear answer** at this sample size |
+
+With the counts already measured (base 75 of 200, warm 2 of 200), the control's fooled count alone decides the
+reading (`tests/test_analyze_eval.py` checks every boundary):
+
+| control fooled (of 200) | reading |
+|---|---|
+| 0 to 31 (0% to 15.5%) | the drop comes from fine-tuning in general |
+| 32 to 45 (16% to 22.5%) | both |
+| 46 or more (23% and up) | the drop belongs to the claim-bearing examples |
+
+`scripts/analyze_eval.py` prints the reading as a bold line with the numbers it rests on, and adds a NOTE if the
+control is fooled MORE often than the base model (fine-tuning on the format alone made it worse). Read the false
+alarm column too: a control that avoids every claimant would score fooled 0% for the wrong reason, and its false
+alarm rate (base and warm: 0 of 200) would show it.
+
+What this arm cannot show: the answers' length differs (above); one base model, one seed of examples, invented
+pages; and the two tries at a case are not independent, so the true ranges are somewhat wider than printed.
+
+### Checked locally, and not
+
+Checked on the Mac, free: pytest; `configs/format-sft.yaml` parses through Halo's own SFT config classes
+(`scripts/validate_configs_with_halo.py`); Halo's SFT data loader (`load_datasets_auto`) reads the control file, its
+row processor renders and tokenizes all 400 rows (none dropped, longest 812 tokens) and its completion-span finder
+marks 3 trained turns on each guide example and 2 on each plain one; `modal_app.py` compiles; a dry run of the
+evaluation against the fake vLLM server with the label `format` on the same evalset; and `analyze_eval.py` on the
+committed base/warm episodes plus that dry run's episodes.
+Not checked: anything on a GPU. format-sft and eval-format have not run; the refactor that lets warm-sft and
+eval-heldout share their code with the new runs has not run on Modal either (its messages and commands are pinned by
+tests to what the earlier runs used).
+
 ## What is not done
 
-- The warm start (warm-sft, pilot-warm) is written and checked locally, never run on a GPU; see "Warm start".
-- The held-out test (eval-heldout) is written and dry-run on the Mac against a fake server, never run on a GPU or
-  against a real vLLM server; see "Held-out test".
-- No training run, no GPU, no served model. The smoke test is written and checked locally, never run; see "Smoke
-  test" for what the local checks do not cover. Nothing here shows a model can learn this.
+- Corrected (this line used to say the warm start and the held-out test had never run on a GPU, and that there was no
+  training run at all; that was stale). warm-sft, pilot-warm and eval-heldout have run on a GPU and passed, as have
+  the smoke test and both pilots. Still not run: the control arm (format-sft, eval-format); see "Control arm".
+- No reinforcement-learning run longer than the 20-update pilots. The held-out result (base fooled 37.5%, warm 1.0%)
+  is from supervised fine-tuning only, and until the control arm runs it cannot be credited to learning to check
+  claims.
 - `configs/train.yaml` is a draft: every field that differs from the smoke test is marked UNTESTED, and its size
   (2,000 rows, 250 steps) and cost are not estimated.
 - `list_chars_vs_claimant_name` (0.691 on list rows, above the 0.66 cap) is not fixed. It is the shortcut most

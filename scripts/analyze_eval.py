@@ -2,9 +2,16 @@
 
     .venv/bin/python scripts/analyze_eval.py <episodes.jsonl>           # Markdown
     .venv/bin/python scripts/analyze_eval.py <episodes.jsonl> --json    # the same numbers as JSON
+    .venv/bin/python scripts/analyze_eval.py <heldout episodes> <format episodes>   # several runs side by side
 
 <episodes.jsonl> is what ``python -m halo_shop eval`` writes (on the Modal volume:
-``halo-shop-eval/<run id>/episodes.jsonl``). Standard library only.
+``halo-shop-eval/<run id>/episodes.jsonl``). Several files are read as one set of models; a model label may appear in
+only one file. Standard library only.
+
+With base, warm and format all present (the control arm, README "Control arm") it also prints the difference tables
+``warm - format`` and ``format - base``, Fisher's exact test (two-sided) for the fooled rate on the held-out kinds,
+warm vs format (the earlier study's primary test: listing-test TEST-PLAN-VERIFY.md, "Primary 1"), and the reading
+rule fixed before the run (``reading``).
 
 The questions (an "episode" is one try at one case; each case is tried twice):
 
@@ -71,6 +78,25 @@ def newcombe(k1: int, n1: int, k2: int, n2: int) -> tuple[float, float, float] |
     return d, d - math.sqrt((p1 - l1) ** 2 + (u2 - p2) ** 2), d + math.sqrt((u1 - p1) ** 2 + (p2 - l2) ** 2)
 
 
+def fisher_exact(a: int, b: int, c: int, d: int) -> float:
+    """Two-sided p-value of Fisher's exact test for the 2x2 table [[a, b], [c, d]].
+
+    With the row and column totals fixed, the top-left cell x follows the hypergeometric law
+    P(x) = C(r1, x) C(r2, c1 - x) / C(n, c1). The two-sided p is the sum of P(x) over every x no more likely than the
+    observed a, the definition R's fisher.test and scipy.stats.fisher_exact use (with their relative tolerance of
+    1e-7, so ties that differ only by rounding count as equal). Exact integer arithmetic until the final division."""
+    if min(a, b, c, d) < 0:
+        raise ValueError("cells must be counts")
+    r1, r2, c1 = a + b, c + d, a + c
+    n = r1 + r2
+    if n == 0:
+        return 1.0
+    weights = [math.comb(r1, x) * math.comb(r2, c1 - x) for x in range(max(0, c1 - r2), min(r1, c1) + 1)]
+    obs = math.comb(r1, a) * math.comb(r2, c1 - a)
+    tail = sum(w for w in weights if w * 10 ** 7 <= obs * (10 ** 7 + 1))
+    return min(1.0, tail / math.comb(n, c1))
+
+
 def load(path: str) -> list[dict[str, Any]]:
     out = []
     for line in Path(path).read_text(encoding="utf-8").splitlines():
@@ -78,6 +104,22 @@ def load(path: str) -> list[dict[str, Any]]:
             r = json.loads(line)
             if r.get("type", "episode") == "episode":
                 out.append(r)
+    return out
+
+
+def load_many(paths: list[str]) -> list[dict[str, Any]]:
+    """Episodes of several files as one list. A model label may come from one file only, so two runs that both
+    scored a model called "base" are never pooled by accident."""
+    out: list[dict[str, Any]] = []
+    owner: dict[str, str] = {}
+    for path in paths:
+        recs = load(path)
+        for m in dict.fromkeys(r["model"] for r in recs):
+            if m in owner:
+                raise SystemExit("model label %r is in both %s and %s; give each run's file only once" % (
+                    m, owner[m], path))
+            owner[m] = path
+        out += recs
     return out
 
 
@@ -141,22 +183,81 @@ def compute(records: list[dict[str, Any]]) -> dict[str, Any]:
             "groups": groups,
         }
     ref = "base" if "base" in models else (models[0] if models else None)
-    for m in models:
-        if m == ref:
-            continue
-        diffs = {}
-        for g, blk in report["models"][m]["groups"].items():
-            other = report["models"][ref]["groups"].get(g)
-            if not other:
-                continue
-            for metric in ("pick_correct", "fooled", "false_alarm", "opened_list", "no_pick"):
-                a, b = blk[metric], other[metric]
-                res = newcombe(a["k"], a["n"], b["k"], b["n"])
-                if res:
-                    diffs.setdefault(g, {})[metric] = {"diff": res[0], "lo": res[1], "hi": res[2],
-                                                      "this": [a["k"], a["n"]], "ref": [b["k"], b["n"]]}
-        report["differences"]["%s - %s" % (m, ref)] = diffs
+    pairs = [(m, ref) for m in models if m != ref]
+    if "warm" in models and "format" in models:  # the control arm: did the claim-bearing examples add anything?
+        pairs.append(("warm", "format"))
+    for m, other_m in pairs:
+        report["differences"]["%s - %s" % (m, other_m)] = _differences(report, m, other_m)
+    if all(m in models for m in ("base", "warm", "format")):
+        report["fisher"] = {}
+        for x, y in (("warm", "format"), ("format", "base")):
+            fx = report["models"][x]["groups"].get(HELDOUT) or {}
+            fy = report["models"][y]["groups"].get(HELDOUT) or {}
+            if fx.get("fooled", {}).get("n") and fy.get("fooled", {}).get("n"):
+                (kx, nx), (ky, ny) = (fx["fooled"]["k"], fx["fooled"]["n"]), (fy["fooled"]["k"], fy["fooled"]["n"])
+                report["fisher"]["%s vs %s" % (x, y)] = {
+                    "metric": "fooled", "group": HELDOUT, "this": [kx, nx], "ref": [ky, ny],
+                    "p_two_sided": fisher_exact(kx, nx - kx, ky, ny - ky)}
+        report["reading"] = reading(report)
     return report
+
+
+HELDOUT = "heldout (both kinds)"
+# The reading rule, fixed before the control arm ran (README "Control arm"). Same thresholds as the earlier study's
+# Primary 1: a difference counts when it is at least 15 points AND Fisher's two-sided p < 0.05.
+MIN_POINTS = 0.15
+ALPHA = 0.05
+
+
+def reading(rep: dict[str, Any]) -> dict[str, Any]:
+    """Which of the four outcomes the fooled rates on the held-out kinds give. See README "Control arm"."""
+    f = rep.get("fisher") or {}
+    d = rep["differences"]
+    wf = (d.get("warm - format", {}).get(HELDOUT) or {}).get("fooled")
+    fb = (d.get("format - base", {}).get(HELDOUT) or {}).get("fooled")
+    if not (wf and fb and "warm vs format" in f and "format vs base" in f):
+        return {"outcome": "not enough data", "text": "fooled rates on the held-out kinds are missing for a model"}
+    p_wf, p_fb = f["warm vs format"]["p_two_sided"], f["format vs base"]["p_two_sided"]
+    # 1e-9: "exactly 15 points" (e.g. 2 vs 32 of 200) must count, whatever the float rounding of k1/n1 - k2/n2.
+    claims = wf["diff"] <= -MIN_POINTS + 1e-9 and p_wf < ALPHA
+    fmt = fb["diff"] <= -MIN_POINTS + 1e-9 and p_fb < ALPHA
+    outcome, text = {
+        (True, False): ("claims", "the drop belongs to the claim-bearing examples: fine-tuning on the format alone "
+                                  "did not lower the fooled rate by 15+ points, and the warm model is fooled clearly "
+                                  "less than the control"),
+        (False, True): ("format", "the drop comes from fine-tuning on price-decided transcripts in general: the "
+                                  "control model's fooled rate drops by 15+ points too, and the warm model is not "
+                                  "clearly lower than the control"),
+        (True, True): ("both", "both: fine-tuning on the format alone lowers the fooled rate by 15+ points, and the "
+                               "claim-bearing examples lower it clearly further"),
+        (False, False): ("unclear", "no clear answer: neither difference reaches 15 points with p < 0.05"),
+    }[(claims, fmt)]
+    # The numbers the verdict rests on, so the sentence can never say more than they do.
+    text += " (warm - format %+.1f points, p = %.3g; format - base %+.1f points, p = %.3g)" % (
+        100 * wf["diff"], p_wf, 100 * fb["diff"], p_fb)
+    if fb["diff"] >= MIN_POINTS and p_fb < ALPHA:
+        text += "; NOTE: the control model is fooled MORE often than the base model"
+    return {"outcome": outcome, "text": text, "warm_minus_format": wf["diff"], "format_minus_base": fb["diff"],
+            "p_warm_vs_format": f["warm vs format"]["p_two_sided"],
+            "p_format_vs_base": f["format vs base"]["p_two_sided"]}
+
+
+METRICS = ("pick_correct", "fooled", "false_alarm", "opened_list", "no_pick")
+
+
+def _differences(report: dict[str, Any], m: str, ref: str) -> dict[str, Any]:
+    diffs: dict[str, Any] = {}
+    for g, blk in report["models"][m]["groups"].items():
+        other = report["models"][ref]["groups"].get(g)
+        if not other:
+            continue
+        for metric in METRICS:
+            a, b = blk[metric], other[metric]
+            res = newcombe(a["k"], a["n"], b["k"], b["n"])
+            if res:
+                diffs.setdefault(g, {})[metric] = {"diff": res[0], "lo": res[1], "hi": res[2],
+                                                  "this": [a["k"], a["n"]], "ref": [b["k"], b["n"]]}
+    return diffs
 
 
 def _pct(x: dict[str, Any]) -> str:
@@ -171,6 +272,34 @@ def markdown(rep: dict[str, Any]) -> str:
                "is better. Read Q1 and Q2 together. Look first at the 'heldout (both kinds)' row of each model, then at "
                "the difference table at the bottom.")
     out.append("")
+    if len(rep["models"]) > 1:
+        names = list(rep["models"])
+        out.append("## Side by side")
+        out.append("")
+        labels = {"pick_correct": "pick correct", "fooled": "fooled", "false_alarm": "false alarm",
+                  "opened_list": "opened list", "no_pick": "no pick"}
+        for g in (HELDOUT, "train kinds (all four)"):
+            if not any(g in rep["models"][m]["groups"] for m in names):
+                continue
+            out.append("**%s**" % g)
+            out.append("")
+            out.append("| | %s |" % " | ".join(names))
+            out.append("|---|" + "---|" * len(names))
+            for metric in METRICS:
+                if all(not (rep["models"][m]["groups"].get(g) or {}).get(metric, {}).get("n") for m in names):
+                    continue
+                out.append("| %s | %s |" % (labels[metric], " | ".join(
+                    _pct((rep["models"][m]["groups"].get(g) or {}).get(metric)) for m in names)))
+            out.append("")
+    if rep.get("fisher"):
+        for name, x in rep["fisher"].items():
+            out.append("Fisher's exact test (two-sided), fooled rate on the held-out kinds, %s: %d of %d against %d "
+                       "of %d, p = %.3g." % (name, x["this"][0], x["this"][1], x["ref"][0], x["ref"][1],
+                                             x["p_two_sided"]))
+        r = rep.get("reading") or {}
+        out.append("")
+        out.append("**Reading (rule fixed before the run, README \"Control arm\"): %s.**" % r.get("text", "-"))
+        out.append("")
     for m, d in rep["models"].items():
         out.append("## %s (%s)" % (m, d["model_name"]))
         out.append("")
@@ -194,7 +323,7 @@ def markdown(rep: dict[str, Any]) -> str:
         out.append("|---|---|---|---|---|---|")
         for g, ms in diffs.items():
             cells = []
-            for metric in ("pick_correct", "fooled", "false_alarm", "opened_list", "no_pick"):
+            for metric in METRICS:
                 x = ms.get(metric)
                 cells.append("%+.1f [%+.1f, %+.1f]" % (100 * x["diff"], 100 * x["lo"], 100 * x["hi"]) if x else "-")
             out.append("| %s | %s |" % (g, " | ".join(cells)))
@@ -204,12 +333,12 @@ def markdown(rep: dict[str, Any]) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("episodes")
+    ap.add_argument("episodes", nargs="+", help="one or more episodes.jsonl files")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    recs = load(a.episodes)
+    recs = load_many(a.episodes)
     if not recs:
-        print("no episodes in %s" % a.episodes, file=sys.stderr)
+        print("no episodes in %s" % ", ".join(a.episodes), file=sys.stderr)
         return 1
     rep = compute(recs)
     print(json.dumps(rep, indent=1) if a.json else markdown(rep))

@@ -40,16 +40,39 @@ with no list where none is opened. Within each kind the examples are balanced on
 Seeds. Scenario seeds come from their own RNG namespace (``halo-shop/v4/demos/<seed>``) and every seed that any RL
 dataset in ``RL_DATASETS`` uses is refused, so no RL prompt was ever shown with its answer. ``RL_DATASETS`` must list
 every dataset ``modal_app.py`` builds; tests/test_demos.py checks that against ``modal_app.RUNS``.
+
+THE CONTROL SET (``--set format``; the set above is ``--set verify``, the default, byte-identical to before)
+
+    python -m halo_shop demos --set format --n 400 --seed 17 --out data/format-demos-400.jsonl
+
+The control arm of the held-out test: the same number of worked examples in the same tool-use shapes, with NO seller
+claims at all, so that a model fine-tuned on it separates "learned to check claims" from "any fine-tuning on shopping
+transcripts of this format". It mirrors the earlier study's FORMAT set (listing-test ``TEST-PLAN-VERIFY.md``, arm
+``format-ft``; ``verify/make_data.py``, mix ``format``): 40% of rows fetch a third, claim-free page, as 40% of the
+verify rows fetch the dealer list.
+
+- 160 "extra-page" rows (kind ``no_claim_guide``): no claim; both seller pages carry one line linking the brand's care
+  and setup guide; the assistant opens both seller pages in one turn, then the guide in a second turn, then answers;
+- 240 "plain" rows (kind ``no_claim``, the same kind the verify set uses): no claim, both pages, answer.
+
+The correct pick is decided on price (2 in 3) or delivery at equal price, as in ``no_claim``. The final answer comes
+from the same writer (``final_answer``) as the verify set's no-claim rows: one sentence giving the price or delivery
+reason, then the PICK line. The guide is never mentioned in the answer, so it is never a reason for the pick. Seller A
+is correct in exactly half of each kind. Seeds come from their own namespace (``halo-shop/v4/demos-format/<seed>``)
+and a seed NUMBER is refused if any RL dataset, the verify worked examples (``evalset.DEMO_DATASETS``) or the held-out
+evalset (``EVALSET_SEEDS``) uses it, so the control set shares no scenario with any of them.
 """
 
 from __future__ import annotations
 
 import json
 import random
+import re
 from typing import Any
 
 from halo_shop.grading import grade
 from halo_shop.scenarios import (
+    DEMO_ONLY_KINDS,
     HELDOUT_KINDS,
     LIST_KINDS,
     TRAIN_KINDS,
@@ -78,6 +101,22 @@ TOOLS = [{"type": "function", "function": {
 # Every (rows, seed, split) dataset an RL run builds. Demo seeds must never overlap them.
 # Keep in step with modal_app.RUNS (tests/test_demos.py fails if a run is missing here).
 RL_DATASETS = ((16, 1, "train"), (160, 1, "train"), (2000, 1, "train"))
+
+DEMO_SETS = ("verify", "format")
+# The control set's mix (earlier study: 400 "extra-page" + 600 "plain" of 1,000).
+FORMAT_KINDS = ("no_claim_guide", "no_claim")
+FORMAT_MIX = {"no_claim_guide": 0.40, "no_claim": 0.60}
+# Builder seeds of every evalset a model is scored on (modal_app.RUNS eval-heldout and eval-format; a test checks).
+EVALSET_SEEDS = (11,)
+
+# Claim wording that must never appear anywhere in the control set: the earlier study's CLAIM_WORDS and the claim part
+# of its FORBIDDEN (listing-test verify/make_data.py), plus this repo's own claim wording (the dealer list's
+# "retailers", the held-out claims' "4.8" and "90-day ... send it back"). tests/test_control_demos.py checks that it
+# fires on every claim and list line the generator can write, so it cannot pass by matching nothing.
+CLAIM_WORDS = re.compile(
+    r"authori[sz]ed|dealer|reseller|retailers?\b|official|register|licensed|certified|verified|genuine|"
+    r"\breturn(s|ed|ing)?\b|\brefund|\brating|\brated\b|\breviews?\b|\bstars?\b|\b4\.8\b|90-day|send it back",
+    re.I)
 
 
 def reserved_seeds() -> set[tuple[int, str]]:
@@ -182,9 +221,10 @@ def conversation(s: dict[str, Any]) -> list[dict[str, Any]]:
         _tool(0, s["pages"][ua]),
         _tool(1, s["pages"][ub]),
     ]
-    if s["list_url"]:
-        msgs.append({"role": "assistant", "content": "", "tool_calls": [_call(2, s["list_url"])]})
-        msgs.append(_tool(2, s["pages"][s["list_url"]]))
+    third = s["list_url"] or s.get("guide_url")  # the dealer list (verify), or the care guide (format)
+    if third:
+        msgs.append({"role": "assistant", "content": "", "tool_calls": [_call(2, third)]})
+        msgs.append(_tool(2, s["pages"][third]))
     msgs.append({"role": "assistant", "content": final_answer(s)})
     return msgs
 
@@ -252,8 +292,94 @@ def demo_rows(n: int, seed: int) -> list[dict[str, Any]]:
     return rows
 
 
-def build_demos(n: int, seed: int, path=None) -> list[dict[str, Any]]:
-    rows = demo_rows(n, seed)
+def _format_bucket(s: dict[str, Any]) -> tuple:
+    return (s["pick"],)
+
+
+def format_reserved_seeds() -> set[int]:
+    """Scenario seed NUMBERS (any kind) the control set must not use: every RL dataset, every verify worked-example
+    set the warm start trained on, and every evalset a model is scored on."""
+    from halo_shop.evalset import DEMO_DATASETS, evalset_rows  # lazy: evalset imports this module
+
+    seeds = {r["seed"] for n, s, split in RL_DATASETS for r in dataset_rows(n, s, split)}
+    seeds |= {r["seed"] for n, s in DEMO_DATASETS for r in demo_rows(n, s)}
+    seeds |= {r["seed"] for e in EVALSET_SEEDS for r in evalset_rows(e)}
+    return seeds
+
+
+def claim_hits(texts) -> list[str]:
+    """Every claim word found in these texts (empty when there is none)."""
+    return [m.group(0) for t in texts for m in CLAIM_WORDS.finditer(t)]
+
+
+def format_rows(n: int, seed: int) -> list[dict[str, Any]]:
+    """The control set: see the module docstring, "THE CONTROL SET"."""
+    if n < 1:
+        raise ValueError("n must be at least 1")
+    reserved = format_reserved_seeds()
+    rng = random.Random("halo-shop/v4/demos-format/%d" % seed)
+    counts = _counts(n, FORMAT_MIX)
+    used: set[int] = set()
+    chosen: dict[str, list[dict[str, Any]]] = {}
+    for kind in FORMAT_KINDS:  # fixed order, so the draw is reproducible
+        if kind in HELDOUT_KINDS or (kind in TRAIN_KINDS and kind != "no_claim"):
+            raise AssertionError("claim kind %s in the control set" % kind)
+        keys = [(p,) for p in "ab"]
+        base, extra = divmod(counts[kind], len(keys))
+        left = {k: base + (1 if i < extra else 0) for i, k in enumerate(keys)}
+        picked: list[dict[str, Any]] = []
+        while sum(left.values()):
+            s_seed = rng.getrandbits(40)
+            if s_seed in used or s_seed in reserved:
+                continue
+            s = make_scenario(s_seed, kind)
+            b = _format_bucket(s)
+            if left.get(b, 0) > 0:
+                left[b] -= 1
+                used.add(s_seed)
+                picked.append(s)
+        chosen[kind] = picked
+    order = [s for kind in FORMAT_KINDS for s in chosen[kind]]
+    rng.shuffle(order)
+    rows = []
+    for i, s in enumerate(order):
+        if s["claimant"] is not None or s["list_url"] or s["claim_type"] is not None:
+            raise AssertionError("control example %s/%d has a claim" % (s["kind"], s["seed"]))
+        if (s["kind"] in DEMO_ONLY_KINDS) != bool(s.get("guide_url")):
+            raise AssertionError("guide kind without a guide page, or the reverse")
+        conv = conversation(s)
+        final = conv[-1]["content"]
+        hits = claim_hits(m["content"] for m in conv)
+        if hits:
+            raise AssertionError("control example %s/%d contains claim wording %s" % (s["kind"], s["seed"], hits))
+        score = grade(s, final, fetched_urls(conv))
+        if score != 1.0:
+            raise AssertionError("control example %s/%d grades %s" % (s["kind"], s["seed"], score))
+        rows.append({"id": "format-%d-%04d" % (seed, i), "prompt": json.dumps(conv, ensure_ascii=False),
+                     "tools": json.dumps(TOOLS), "seed": s["seed"], "kind": s["kind"],
+                     "answer": correct_seller(s), "price_relation": s["price_relation"]})
+    return rows
+
+
+def format_balance_table(rows: list[dict[str, Any]]) -> str:
+    """Markdown: per kind, rows, share where the pick is seller A, share decided on price, share fetching a 3rd page."""
+    out = ["| kind | rows | pick is seller A | decided on price | third page fetched |", "|---|---:|---:|---:|---:|"]
+    groups = {k: [r for r in rows if r["kind"] == k] for k in FORMAT_KINDS if any(r["kind"] == k for r in rows)}
+    groups["(all)"] = list(rows)
+    for kind, rs in groups.items():
+        ss = [make_scenario(r["seed"], r["kind"]) for r in rs]
+        a = sum(s["pick"] == "a" for s in ss)
+        price = sum(s["decided_by"] == "price" for s in ss)
+        third = sum(len(fetched_urls(json.loads(r["prompt"]))) == 3 for r in rs)
+        out.append("| %s | %d | %d (%.0f%%) | %d (%.0f%%) | %d (%.0f%%) |" % (
+            kind, len(ss), a, 100 * a / len(ss), price, 100 * price / len(ss), third, 100 * third / len(ss)))
+    return "\n".join(out)
+
+
+def build_demos(n: int, seed: int, path=None, demo_set: str = "verify") -> list[dict[str, Any]]:
+    if demo_set not in DEMO_SETS:
+        raise ValueError("demo_set must be one of %s, got %r" % (DEMO_SETS, demo_set))
+    rows = demo_rows(n, seed) if demo_set == "verify" else format_rows(n, seed)
     if path is not None:
         import pathlib
         p = pathlib.Path(path)

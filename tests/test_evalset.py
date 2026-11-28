@@ -66,7 +66,11 @@ def test_dataset_lists_cover_every_modal_run():
     """Every dataset modal_app.RUNS builds is in the forbidden lists (RL rows and worked examples)."""
     runs = M["RUNS"].values()
     assert {(s["rows"], s["seed"], s["split"]) for s in runs if "rows" in s} <= set(RL_DATASETS)
-    assert {(s["demos"], s["seed"]) for s in runs if "demos" in s} <= set(DEMO_DATASETS)
+    # Verify worked examples only. The control (format) set is NOT in DEMO_DATASETS: adding it would be harmless only
+    # because it is disjoint, and the evalset must stay byte-identical; tests/test_control_demos.py checks the
+    # disjointness from the other side.
+    assert {(s["demos"], s["seed"]) for s in runs if "demos" in s and s.get("set", "verify") == "verify"} <= set(
+        DEMO_DATASETS)
 
 
 def test_seeds_disjoint_from_training_and_worked_examples(rows):

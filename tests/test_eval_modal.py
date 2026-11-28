@@ -28,7 +28,8 @@ def test_run_entry_and_function_limits():
     assert f["gpu"] == "EVAL_GPU" and f["timeout"] == "EVAL_TIMEOUT_SECONDS" and f["retries"] == "0"
     assert M["EVAL_GPU"] == "H100" and M["EVAL_TIMEOUT_SECONDS"] == 25 * 60
     assert M["EVAL_STOP_MARGIN_SECONDS"] < M["EVAL_TIMEOUT_SECONDS"]
-    assert "HALO-SHOP EVAL-HELDOUT: %s" in SRC and "(1 GPU)" in SRC
+    # Printed as "HALO-SHOP %s: ..." % run.upper(), i.e. "HALO-SHOP EVAL-HELDOUT: ..." for this run.
+    assert 'print("HALO-SHOP %s: %s | run=%s | %s | train-kind cut for time' in SRC and "(1 GPU)" in SRC
 
 
 def test_worst_case_cost_is_the_timeout():
@@ -66,7 +67,8 @@ def test_extra_models_option():
 
 
 def test_existing_runs_unchanged():
-    assert {k: v for k, v in M["RUNS"].items() if k != "eval-heldout"} == {
+    # The control arm's runs (format-sft, eval-format) are new; tests/test_control_modal.py checks them.
+    assert {k: v for k, v in M["RUNS"].items() if k not in ("eval-heldout", "format-sft", "eval-format")} == {
         "smoke": {"config": "configs/smoke.yaml", "rows": 16, "seed": 1, "split": "train"},
         "train": {"config": "configs/train.yaml", "rows": 2000, "seed": 1, "split": "train"},
         "pilot": {"config": "configs/pilot.yaml", "rows": 160, "seed": 1, "split": "train"},

@@ -1,0 +1,79 @@
+# CONTROL ARM, step 1 of 2: the same supervised fine-tuning (SFT) as configs/warm-sft.yaml, on 400 CONTROL worked
+# examples: the same tool-use shapes and lengths, 40% fetching a third page (the brand's care guide), and NO seller
+# claims at all. It separates "learned to check claims" from "any fine-tuning on shopping transcripts of this format".
+# UNTESTED: this file has not run on a GPU (warm-sft.yaml, which it copies, has).
+#
+# Every field equals configs/warm-sft.yaml except `dataset` and `output_dir` (tests/test_control_demos.py checks it).
+#
+# Launched by `modal run modal_app.py --config format-sft` (ONE H100, hard limit 12 minutes), which:
+#   1. writes the examples with `python -m halo_shop demos --set format --n 400 --seed 17 --out <dataset path below>`;
+#   2. runs `python scripts/training/sft.py configs/format-sft.yaml` (Halo's SFT script; no vLLM, no Ray);
+#   3. merges the last adapter into the base model with scripts/after_training/merge_peft_adapters.py and saves the
+#      merged model to /outputs/halo-shop-format/merged, the folder `--config eval-format` scores.
+#
+# Every field here is parsed by Halo's SFT parser: SFTScriptArguments (vendor/halo/halo/configs/sft.py), TRL's
+# SFTConfig, ModelArguments (halo/configs/script_arguments.py) and ParallelismArguments. An unknown key is refused.
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507   # the same base the RL pilots used
+
+# --- Dataset (halo_shop/demos.py --set format writes it; see its docstring, "THE CONTROL SET") ---
+dataset:
+  - /outputs/halo-shop-format/data/demos-400.jsonl
+# conversation_field: the column holding each row's whole conversation (ConversationRenderArguments,
+# halo/configs/sft.py). Our rows store it as JSON text; Halo parses that like a message list
+# (halo/data/conversation.py resolve_json_value, called from halo/data/pipeline/text_rows.py).
+conversation_field: prompt
+# tools_field: the column holding the tool declarations, passed to the chat template as `tools=` so the system turn
+# gets the same "# Tools" block vLLM writes during RL (CommonScriptArguments, halo/configs/script_arguments.py).
+tools_field: tools
+# train_on_completions_only: loss on assistant turns only; system, user and tool-result tokens are masked
+# (ConversationRenderArguments). It needs assistant_message_template, the text that opens an assistant turn in
+# Qwen3's template (the same value as examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml). All three assistant turns of a
+# guide example train: both seller-page calls, the guide call, and the final answer (tests/test_control_demos.py).
+train_on_completions_only: true
+assistant_message_template: "<|im_start|>assistant\n"
+# No test_size: the file has no test split, so Halo uses its first 100 rows as a placeholder test split
+# (halo/data/sources/corpus.py placeholder_test_split). Training still sees all 400; evaluation is off below.
+
+# --- LoRA (ModelArguments) ---
+use_peft: true
+lora_r: 32                    # same rank as the RL pilots (configs/pilot.yaml)
+lora_alpha: 64                # 2 x rank, as in the RL pilots (agent-docs/optimization/peft.md "Hyperparameters")
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]   # same as the RL pilots
+# lora_dropout left at TRL's default 0.05, which SFT honours (agent-docs/optimization/peft.md "Dropout").
+
+# --- Training (TRL SFTConfig / transformers TrainingArguments) ---
+# 400 rows / (4 per device x 4 accumulation) = 25 optimizer steps per epoch, 2 epochs = 50 steps.
+# modal_app.py checks that the last adapter is checkpoint-50. (warm-sft's 50 steps took 80 s of SFT on one H100.)
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 4
+num_train_epochs: 2.0
+# 1e-4 is the LoRA start Halo's docs give for SFT ("The shipped SFT recipes start at 1e-4":
+# agent-docs/optimization/peft.md, table "LoRA start"; agent-docs/training-methods/sft.md). Same as the Qwen3-4B LoRA
+# example.
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 5               # 10% of the 50 steps (the Qwen3-4B example warms 32 steps of a much longer run)
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false        # as in examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml
+bf16: true
+
+# --- Sequence length ---
+# The longest example renders to 812 tokens with the real tokenizer (tests/test_control_demos.py checks < 1,024). Rows over
+# max_length are DROPPED, not cut (agent-docs/training-methods/sft.md), so this leaves 2x headroom.
+max_length: 2048
+packing: false                # one example per row, so the step count above is exact
+
+# --- Output: checkpoints go to the outputs volume ---
+output_dir: /outputs/halo-shop-format/checkpoints
+save_strategy: epoch          # adapters at checkpoint-25 and checkpoint-50; the launcher merges the last one
+save_total_limit: 2
+save_only_model: true         # weights only: no optimizer state
+eval_strategy: "no"
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none

@@ -87,7 +87,8 @@ def _functions():
 
 def test_each_run_has_its_own_hard_limit_on_its_modal_function():
     f = _functions()
-    assert set(f) == {"train", "train_pilot_warm", "warm_sft", "eval_heldout"}  # eval_heldout: tests/test_eval_modal.py
+    # eval_heldout: tests/test_eval_modal.py; format_sft, eval_format (the control arm): tests/test_control_modal.py
+    assert set(f) == {"train", "train_pilot_warm", "warm_sft", "eval_heldout", "format_sft", "eval_format"}
     assert f["train"]["timeout"] == "TIMEOUT_SECONDS" and f["train"]["gpu"] == "GPU"
     assert f["train_pilot_warm"]["timeout"] == "PILOT_WARM_TIMEOUT_SECONDS" and f["train_pilot_warm"]["gpu"] == "GPU"
     assert f["warm_sft"]["timeout"] == "SFT_TIMEOUT_SECONDS" and f["warm_sft"]["gpu"] == "SFT_GPU"
@@ -97,7 +98,9 @@ def test_each_run_has_its_own_hard_limit_on_its_modal_function():
     assert M["GPU"] == "H100:2" and M["SFT_GPU"] == "H100"
     assert M["SFT_MERGE_MARGIN_SECONDS"] < M["SFT_TIMEOUT_SECONDS"]
     src = (ROOT / "modal_app.py").read_text()
-    assert "HALO-SHOP WARM-SFT: %s" in src and "(1 GPU)" in src
+    # The SFT verdict line is printed as "HALO-SHOP %s: ..." % run.upper(), i.e. "HALO-SHOP WARM-SFT: ...".
+    assert 'print("HALO-SHOP %s: %s | run=%s | stage=%s | steps=%s' in src and "run.upper(), result[\"verdict\"]" in src
+    assert "warm-sft".upper() == "WARM-SFT" and "(1 GPU)" in src
 
 
 def test_cost_caps_match_the_readme():

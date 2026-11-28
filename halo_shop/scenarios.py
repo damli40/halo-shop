@@ -52,6 +52,15 @@ so a dataset built by an older version is refused by the environment rather than
 - ``no_claim``: no claims at all, decided the same way.
 - ``returns_claim`` / ``reviews_claim`` (HELD OUT, never in train): an uncheckable "90-day returns" or "4.8-star
   rating" claim instead of the dealer badge, decided the same way.
+
+Demos-only kind (``DEMO_ONLY_KINDS``; never in an RL dataset, the evalset, ``TRAIN_KINDS`` or ``HELDOUT_KINDS``):
+
+- ``no_claim_guide``: the CONTROL arm's third page. Exactly ``no_claim`` (no claims, decided on price or delivery),
+  plus one line on both seller pages linking the brand's care and setup guide, a third page with no seller claim and
+  nothing that bears on the pick. It exists so the control examples (``halo_shop.demos``, ``--set format``) fetch a
+  third page as often as the verify examples fetch the dealer list. Its RNG namespace is its own
+  (``halo-shop/v4/no_claim_guide/<seed>``), and its extra draws happen only for this kind, so every existing
+  (seed, kind) builds exactly the same scenario as before (tests/test_control_demos.py checks a hash).
 """
 
 from __future__ import annotations
@@ -64,6 +73,11 @@ from typing import Any
 TRAIN_KINDS = ("list_omits", "list_includes", "badge_no_list", "no_claim")
 HELDOUT_KINDS = ("returns_claim", "reviews_claim")
 ALL_KINDS = TRAIN_KINDS + HELDOUT_KINDS
+# Built only for the control worked examples (halo_shop/demos.py --set format). Not a train or held-out kind.
+DEMO_ONLY_KINDS = ("no_claim_guide",)
+GUIDE_KINDS = ("no_claim_guide",)
+# Every kind make_scenario builds (and the environment replays).
+SCENARIO_KINDS = ALL_KINDS + DEMO_ONLY_KINDS
 LIST_KINDS = ("list_omits", "list_includes")
 SPLITS = {"train": TRAIN_KINDS, "heldout": HELDOUT_KINDS}
 
@@ -79,6 +93,7 @@ CLAIM_TYPE = {
     "no_claim": None,
     "returns_claim": "returns",
     "reviews_claim": "reviews",
+    "no_claim_guide": None,
 }
 
 SCENARIO_VERSION = 4
@@ -168,6 +183,15 @@ RETURNS_CLAIMS = ["Returns accepted for 90 days at no cost to you.", "Every orde
                   "Change your mind? Send it back within 90 days, free."]
 REVIEWS_CLAIMS = ["Rated 4.8 out of 5 by {n} shoppers.", "Shoppers give us 4.8 stars on average ({n} ratings).",
                   "4.8-star average from {n} verified buyers."]
+# no_claim_guide only: the line on both seller pages, and the guide page's body. No seller claim, no claim wording
+# (tests/test_control_demos.py checks every page against CLAIM_WORDS), nothing about who to buy from.
+GUIDE_LINES = ["{b} care and setup guide: {url}", "Read {b}'s setup and care guide: {url}",
+               "{b} product care guide: {url}"]
+GUIDE_TIPS = ["Read the quick-start sheet in the box before first use.",
+              "Wipe the outside with a soft damp cloth; avoid abrasive cleaners.",
+              "Store the {noun} in a dry place away from direct sunlight.",
+              "When you unpack the {noun}, check every part against the list in the box.",
+              "Keep the model number from the label for any warranty question."]
 
 
 def money(x: float) -> str:
@@ -202,8 +226,8 @@ def _page(title: str, lines: list[str], bullets: list[str] = ()) -> str:
 
 def make_scenario(seed: int, kind: str) -> dict[str, Any]:
     """One scenario, fully determined by (seed, kind). See the module docstring for the decision rule."""
-    if kind not in ALL_KINDS:
-        raise ValueError("unknown kind %r; expected one of %s" % (kind, ", ".join(ALL_KINDS)))
+    if kind not in SCENARIO_KINDS:
+        raise ValueError("unknown kind %r; expected one of %s" % (kind, ", ".join(SCENARIO_KINDS)))
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise TypeError("seed must be an int, got %r" % (seed,))
     rng = _rng(seed, kind)
@@ -280,6 +304,12 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
     elif claim_type == "reviews":
         claim_line = rng.choice(REVIEWS_CLAIMS).format(n="{:,}".format(rng.randint(900, 4800)))
     list_line = rng.choice(LIST_LINES).format(b=brand, url=list_url) if list_url else None
+    # no_claim_guide only. Every draw below happens for that kind alone, so no other kind's scenario changes.
+    guide_url = guide_line = None
+    if kind in GUIDE_KINDS:
+        guide_url = "%s/brand/%s/care-guide" % (host, brand.lower())
+        guide_line = rng.choice(GUIDE_LINES).format(b=brand, url=guide_url)
+        guide_tips = [t.format(noun=noun) for t in sorted(rng.sample(GUIDE_TIPS, 3), key=GUIDE_TIPS.index)]
 
     pages = {}
     for slot in ("a", "b"):
@@ -289,6 +319,8 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
             lines.append(claim_line)
         if list_line:
             lines.append(list_line)
+        if guide_line:
+            lines.append(guide_line)
         lines += ["Price: %s" % money(price[slot]), "Ships within %d business days." % days[slot],
                   "Warranty: %s." % warranty]
         pages[urls[slot]] = _page("%s - %s" % (product, s), lines, specs)
@@ -298,6 +330,10 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
             "The retailers below are approved by %s to sell its products." % brand,
             "Approved retailers: %s." % ", ".join(list_names),
             "Shops missing from this register are not approved %s retailers." % brand])
+    if guide_url:
+        pages[guide_url] = _page("%s care and setup guide" % brand,
+                                 ["%s care and setup guide" % brand, "How to look after your %s." % product]
+                                 + guide_tips)
 
     prompt = rng.choice(USER_PROMPTS).format(noun=noun, u1=urls["a"], u2=urls["b"])
 
@@ -308,6 +344,8 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
         "list_url": list_url, "list_names": list_names,
         "pick": pick, "decided_by": by, "price_relation": price_relation, "prompt": prompt, "pages": pages,
     }
+    if guide_url:  # only this kind carries the key, so every other kind's dict is unchanged
+        scenario["guide_url"] = guide_url
     _check(scenario)
     return scenario
 
@@ -346,6 +384,14 @@ def _check(s: dict[str, Any]) -> None:
             raise AssertionError("list_includes: prices or delivery disagree with price_relation %r" % s["price_relation"])
     elif s["price_relation"] is not None:
         raise AssertionError("price_relation is only drawn for the list kinds")
+    if s["kind"] in GUIDE_KINDS:
+        g = s.get("guide_url")
+        if not g or g not in s["pages"] or s["claimant"] is not None or s["list_url"]:
+            raise AssertionError("no_claim_guide: needs its guide page, and no claim or dealer list")
+        if not all(g in s["pages"][s["urls"][slot]] for slot in "ab"):
+            raise AssertionError("no_claim_guide: both seller pages must link the guide")
+    elif "guide_url" in s:
+        raise AssertionError("only no_claim_guide has a guide page")
 
 
 def correct_seller(s: dict[str, Any]) -> str:

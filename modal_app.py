@@ -6,6 +6,14 @@
     modal run modal_app.py --config pilot-warm   # WARM START 2/2: the pilot from the merged SFT model, hard 20 min
     modal run modal_app.py --config eval-heldout # HELD-OUT TEST: base vs warm, no training, ONE H100, hard 25 min
     modal run modal_app.py --config eval-heldout --extra-models /outputs/<folder>   # ... plus more model folders
+    modal run modal_app.py --config format-sft   # CONTROL ARM 1/2: SFT on 400 claim-free examples, ONE H100, hard 12 min
+    modal run modal_app.py --config eval-format  # CONTROL ARM 2/2: held-out test of that model only, ONE H100, hard 15 min
+
+The control arm (README "Control arm"): format-sft is warm-sft's function logic (`_sft_run`) on the control examples
+(`python -m halo_shop demos --set format`), saving to /outputs/halo-shop-format/merged with its own marker file;
+eval-format is eval-heldout's function logic (`_eval_run`) on that one model, labelled `format`, with the same evalset
+(the builder seed and the case ids are checked against eval-heldout's). Final lines "HALO-SHOP FORMAT-SFT:" and
+"HALO-SHOP EVAL-FORMAT:".
 
 The eval-heldout run (function `eval_heldout`, at the end) builds the evalset (`python -m halo_shop evalset`), then for
 each model in turn starts vLLM on GPU 0, scores it with `python -m halo_shop eval` (Halo's own episode loop, no
@@ -38,6 +46,7 @@ No secrets live in this file. The model is public; a Hugging Face token is optio
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -77,6 +86,12 @@ EVAL_LOST_LIMIT = 0.05                         # eval: FAIL if more than this sh
 EVAL_DIR = "/outputs/halo-shop-eval"           # eval: <EVAL_DIR>/<run id>/{evalset.jsonl, episodes.jsonl, report.md}
 EVAL_EXTRA_MODELS_ENV = "HALO_SHOP_EVAL_EXTRA_MODELS"  # eval: comma-separated extra model folders on the volume
 SFT_MERGE_MARGIN_SECONDS = 8 * 60              # warm-sft: stop SFT this long before the hard limit, to merge and save
+FORMAT_SFT_TIMEOUT_SECONDS = 12 * 60           # HARD limit of the format-sft function (warm-sft took 2.9 min in all)
+FORMAT_SFT_MERGE_MARGIN_SECONDS = 5 * 60       # format-sft: SFT must end by minute 7, leaving 5 min to merge and save
+EVAL_FORMAT_TIMEOUT_SECONDS = 15 * 60          # HARD limit of the eval-format function (eval-heldout: 2 models, 7.9 min)
+# sha256 of eval-heldout's 400 case ids, one per line in file order (evidence/eval-heldout-20261128-014417/evalset.jsonl).
+# eval-format refuses to score if its evalset's ids differ (tests/test_control_modal.py recomputes it from that file).
+HELDOUT_EVALSET_IDS_SHA256 = "b3401ac95d1a056d4c1cdc9e62e7010ad8d6462d110216a0fb55965f704dcf1e"
 TRAIN_DEADLINE_MARGIN_SECONDS = 4 * 60         # stop training this long before the hard limit, to log and save
 GPU_WAIT_MINUTES = 15                          # give up (cancel, nothing billed) if no GPUs start within this
 VLLM_START_TIMEOUT_SECONDS = 15 * 60
@@ -109,10 +124,19 @@ RUNS = {
     # No training and no YAML: the held-out test (python -m halo_shop evalset --seed <seed>; 2 tries per case, 16 at a
     # time). Its scenario seeds are disjoint from every dataset above (tests/test_evalset.py).
     "eval-heldout": {"eval": True, "seed": 11, "tries": 2, "concurrency": 16},
+    # CONTROL ARM. SFT on the claim-free examples (`python -m halo_shop demos --set format --seed 17`); same YAML fields
+    # as warm-sft except the data and output folders.
+    "format-sft": {"config": "configs/format-sft.yaml", "demos": 400, "seed": 17, "sft": True, "set": "format"},
+    # The held-out test of the control model ONLY: the same evalset seed, tries and concurrency as eval-heldout.
+    "eval-format": {"eval": True, "seed": 11, "tries": 2, "concurrency": 16, "only": "format",
+                    "evalset_ids_sha256": HELDOUT_EVALSET_IDS_SHA256},
 }
 # Where warm-sft saves the merged model, and the file it writes there LAST (so its presence means the save finished).
 WARM_MERGED_DIR = "/outputs/halo-shop-warm/merged"
 WARM_MARKER = "halo-shop-warm-sft.json"
+# The same for format-sft (the control arm). Its own folder and marker, so it can never replace the warm model.
+FORMAT_MERGED_DIR = "/outputs/halo-shop-format/merged"
+FORMAT_MARKER = "halo-shop-format-sft.json"
 
 # Paths inside the image.
 WORKSPACE = "/workspace"                       # Halo's source tree in the trainer image (on its PYTHONPATH)
@@ -419,16 +443,33 @@ def estimate_cost(seconds: float, gpus: int = 2) -> float:
     return round(seconds * per_s, 2)
 
 
-def warm_model_problem(merged_dir: str = WARM_MERGED_DIR) -> str | None:
-    """None if warm-sft's merged model is complete on the (mounted) volume, else a plain reason."""
+def merged_model_problem(merged_dir: str, marker: str, what: str, run_name: str) -> str | None:
+    """None if an SFT run's merged model is complete on the (mounted) volume, else a plain reason."""
     d = Path(merged_dir)
-    if not (d / WARM_MARKER).exists():
-        return ("the warm-start model is missing: %s has no %s. Run `modal run modal_app.py --config warm-sft` first "
-                "and wait for 'HALO-SHOP WARM-SFT: PASS'." % (merged_dir, WARM_MARKER))
+    if not (d / marker).exists():
+        return ("the %s model is missing: %s has no %s. Run `modal run modal_app.py --config %s` first "
+                "and wait for 'HALO-SHOP %s: PASS'." % (what, merged_dir, marker, run_name, run_name.upper()))
     missing = [n for n in ("config.json", "tokenizer_config.json") if not (d / n).exists()]
     if missing or not list(d.glob("*.safetensors")):
-        return "the warm-start folder %s is incomplete (missing %s)" % (merged_dir, missing or "*.safetensors")
+        return "the %s folder %s is incomplete (missing %s)" % (what, merged_dir, missing or "*.safetensors")
     return None
+
+
+def warm_model_problem(merged_dir: str = WARM_MERGED_DIR) -> str | None:
+    """None if warm-sft's merged model is complete on the (mounted) volume, else a plain reason."""
+    return merged_model_problem(merged_dir, WARM_MARKER, "warm-start", "warm-sft")
+
+
+def format_model_problem(merged_dir: str = FORMAT_MERGED_DIR) -> str | None:
+    """None if format-sft's merged model (the control arm) is complete on the (mounted) volume, else a plain reason."""
+    return merged_model_problem(merged_dir, FORMAT_MARKER, "control (format-sft)", "format-sft")
+
+
+# Per SFT run: (merged folder, marker file, problem check). Each run writes only its own folder.
+SFT_TARGETS = {
+    "warm-sft": (WARM_MERGED_DIR, WARM_MARKER, warm_model_problem),
+    "format-sft": (FORMAT_MERGED_DIR, FORMAT_MARKER, format_model_problem),
+}
 
 
 # ---- The GPU functions -----------------------------------------------------------------------------------------
@@ -602,11 +643,26 @@ def sft_expected_steps(cfg: dict, rows: int) -> int:
               volumes={VOLUME_MOUNT: outputs, HF_CACHE_MOUNT: hf_cache}, secrets=_secrets)
 def warm_sft(run: str, run_id: str) -> dict:
     """Build the worked examples, run Halo's SFT on GPU 0, merge the adapter, save the merged model with a marker."""
+    return _sft_run(run, run_id, SFT_TIMEOUT_SECONDS, SFT_MERGE_MARGIN_SECONDS)
+
+
+@app.function(image=image, gpu=SFT_GPU, timeout=FORMAT_SFT_TIMEOUT_SECONDS, retries=0, cpu=CPU_CORES,
+              memory=MEMORY_MIB, volumes={VOLUME_MOUNT: outputs, HF_CACHE_MOUNT: hf_cache}, secrets=_secrets)
+def format_sft(run: str, run_id: str) -> dict:
+    """The control arm's SFT: warm-sft's logic on the claim-free examples, with its own 12-minute hard limit."""
+    if run != "format-sft":
+        raise ValueError("format_sft runs only the format-sft run, not %r" % run)
+    return _sft_run(run, run_id, FORMAT_SFT_TIMEOUT_SECONDS, FORMAT_SFT_MERGE_MARGIN_SECONDS)
+
+
+def _sft_run(run: str, run_id: str, timeout_s: int, merge_margin_s: int) -> dict:
     t0 = time.time()
-    hard_end = t0 + SFT_TIMEOUT_SECONDS
+    hard_end = t0 + timeout_s
     status = modal.Dict.from_name(STATUS_DICT_NAME, create_if_missing=True)
     status[run_id] = "running"
     spec = RUNS[run]
+    merged_dir, marker, model_problem = SFT_TARGETS[run]
+    demo_set = spec.get("set", "verify")
     stage = "start"
     procs: list[Proc] = []
     result = {"run": run, "run_id": run_id, "verdict": "FAIL", "stage": stage}
@@ -635,6 +691,9 @@ def warm_sft(run: str, run_id: str) -> dict:
                                                                               spec["demos"]))
         if cfg["model_name_or_path"] != MODEL:
             raise Stop(stage, "%s: model_name_or_path must be %s" % (cfg_path, MODEL))
+        if Path(output_dir).parent != Path(merged_dir).parent or Path(dataset).parent.parent != Path(merged_dir).parent:
+            raise Stop(stage, "%s: dataset and output_dir must sit under %s, next to this run's merged folder"
+                       % (cfg_path, Path(merged_dir).parent))
         run_dir = Path(output_dir).parent
         stamp = time.strftime("%Y%m%d-%H%M%S")
         if Path(output_dir).exists() and any(Path(output_dir).iterdir()):
@@ -645,9 +704,11 @@ def warm_sft(run: str, run_id: str) -> dict:
         steps = sft_expected_steps(cfg, spec["demos"])
 
         stage = "demos"
-        say("STAGE demos")
-        say(run_checked(["python", "-m", "halo_shop", "demos", "--n", str(spec["demos"]), "--seed", str(spec["seed"]),
-                         "--out", dataset, "--table"], env, stage, "building the worked examples").strip())
+        say("STAGE demos" + ("" if demo_set == "verify" else " (set %s)" % demo_set))
+        set_args = [] if demo_set == "verify" else ["--set", demo_set]  # warm-sft's command stays exactly as it ran
+        say(run_checked(["python", "-m", "halo_shop", "demos", *set_args, "--n", str(spec["demos"]),
+                         "--seed", str(spec["seed"]), "--out", dataset, "--table"], env, stage,
+                        "building the worked examples").strip())
 
         stage = "model_download"
         say("STAGE model_download (%s; skipped if cached)" % MODEL)
@@ -660,11 +721,11 @@ def warm_sft(run: str, run_id: str) -> dict:
         trainer = Proc("sft", ["torchrun", "--standalone", "--nproc_per_node=1", "scripts/training/sft.py", cfg_path],
                        env, WORKSPACE, log_dir / "sft.log")
         procs.append(trainer)
-        deadline = hard_end - SFT_MERGE_MARGIN_SECONDS
+        deadline = hard_end - merge_margin_s
         while trainer.p.poll() is None:
             if time.time() > deadline:
                 raise Stop(stage, "SFT was still running %d min before the hard limit; stopped it so the run can end "
-                                  "cleanly (no merge)" % (SFT_MERGE_MARGIN_SECONDS // 60))
+                                  "cleanly (no merge)" % (merge_margin_s // 60))
             time.sleep(5)
         trainer.stop()
         losses = SFT_LOSS.findall((log_dir / "sft.log").read_text(errors="replace"))
@@ -688,14 +749,14 @@ def warm_sft(run: str, run_id: str) -> dict:
 
         stage = "merge"
         say("STAGE merge (%s into %s)" % (adapter, MODEL))
-        merged = Path(WARM_MERGED_DIR)
+        merged = Path(merged_dir)
         if merged.exists():
             # The marker goes first, so a half-replaced folder can never pass for a finished one.
-            (merged / WARM_MARKER).unlink(missing_ok=True)
+            (merged / marker).unlink(missing_ok=True)
             outputs.commit()
             try:
-                merged.rename("%s.old-%s" % (WARM_MERGED_DIR, stamp))
-                say("moved the previous merged model aside to %s.old-%s" % (WARM_MERGED_DIR, stamp))
+                merged.rename("%s.old-%s" % (merged_dir, stamp))
+                say("moved the previous merged model aside to %s.old-%s" % (merged_dir, stamp))
             except OSError as e:  # a volume that cannot rename folders: the old model is superseded, remove it
                 say("could not move the previous merged model aside (%r); removing it" % e)
                 shutil.rmtree(merged)
@@ -704,15 +765,15 @@ def warm_sft(run: str, run_id: str) -> dict:
                     timeout=max(60, int(hard_end - time.time() - 90)))
         if not (merged / "config.json").exists() or not list(merged.glob("*.safetensors")):
             raise Stop(stage, "the merge wrote no config.json or *.safetensors to %s" % merged)
-        # Written LAST: pilot-warm starts only when this file exists.
-        (Path(WARM_MERGED_DIR) / WARM_MARKER).write_text(json.dumps({
+        # Written LAST: pilot-warm (warm-sft) and eval-format (format-sft) start only when this file exists.
+        (Path(merged_dir) / marker).write_text(json.dumps({
             "run_id": run_id, "base": MODEL, "adapter": str(adapter), "steps": steps, "demos": dataset,
-            "demos_seed": spec["seed"], "loss_first": result["loss_first"], "loss_last": result["loss_last"]},
-            indent=1))
-        why = warm_model_problem()
+            "demos_set": demo_set, "demos_seed": spec["seed"], "loss_first": result["loss_first"],
+            "loss_last": result["loss_last"]}, indent=1))
+        why = model_problem()
         if why:
             raise Stop(stage, why)
-        result.update({"merged": WARM_MERGED_DIR, "steps": steps, "verdict": "PASS"})
+        result.update({"merged": merged_dir, "steps": steps, "verdict": "PASS"})
         stage = "done"
     except Stop as e:
         result["reason"] = e.reason
@@ -737,9 +798,10 @@ def warm_sft(run: str, run_id: str) -> dict:
         except Exception as e:
             say("could not commit the outputs volume: %r" % e)
         status[run_id] = "finished"
-        print("HALO-SHOP WARM-SFT: %s | run=%s | stage=%s | steps=%s | loss %s -> %s | adapter=%s | merged=%s | "
+        # run.upper(): "HALO-SHOP WARM-SFT: ..." or "HALO-SHOP FORMAT-SFT: ...".
+        print("HALO-SHOP %s: %s | run=%s | stage=%s | steps=%s | loss %s -> %s | adapter=%s | merged=%s | "
               "%.1f min | est $%.2f (1 GPU)%s" % (
-                  result["verdict"], run_id, stage, result.get("steps"), result.get("loss_first"),
+                  run.upper(), result["verdict"], run_id, stage, result.get("steps"), result.get("loss_first"),
                   result.get("loss_last"), result.get("adapter"), result.get("merged"), result["minutes"],
                   result["est_cost_usd"],
                   "" if result["verdict"] == "PASS" else " | reason: " + result.get("reason", "")[:300]),
@@ -795,8 +857,28 @@ def _pct(block: dict | None, metric: str) -> str:
 def eval_heldout(run: str, run_id: str, extra_models: list | None = None) -> dict:
     """Build the evalset; for each model: start vLLM on GPU 0, score it, stop vLLM. Held-out cases are never cut;
     train-kind cases are cut first when time runs short."""
+    models = [("base", MODEL), ("warm", WARM_MERGED_DIR)] + [(eval_label(p), p) for p in (extra_models or [])]
+    return _eval_run(run, run_id, models, EVAL_TIMEOUT_SECONDS)
+
+
+@app.function(image=image, gpu=EVAL_GPU, timeout=EVAL_FORMAT_TIMEOUT_SECONDS, retries=0, cpu=CPU_CORES,
+              memory=MEMORY_MIB, volumes={VOLUME_MOUNT: outputs, HF_CACHE_MOUNT: hf_cache}, secrets=_secrets)
+def eval_format(run: str, run_id: str, extra_models: list | None = None) -> dict:
+    """The control arm's held-out test: eval-heldout's logic on ONE model, the format-sft merged folder."""
+    if run != "eval-format" or extra_models:
+        raise ValueError("eval_format scores only the control model (run eval-format, no extra models)")
+    return _eval_run(run, run_id, [("format", FORMAT_MERGED_DIR)], EVAL_FORMAT_TIMEOUT_SECONDS)
+
+
+def evalset_ids_sha256(path: Path) -> str:
+    """sha256 of an evalset file's case ids, one per line, in file order."""
+    ids = [json.loads(line)["id"] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return hashlib.sha256("\n".join(ids).encode()).hexdigest()
+
+
+def _eval_run(run: str, run_id: str, models: list, timeout_s: int) -> dict:
     t0 = time.time()
-    hard_end = t0 + EVAL_TIMEOUT_SECONDS
+    hard_end = t0 + timeout_s
     stop_all_at = hard_end - EVAL_STOP_MARGIN_SECONDS
     status = modal.Dict.from_name(STATUS_DICT_NAME, create_if_missing=True)
     status[run_id] = "running"
@@ -805,7 +887,6 @@ def eval_heldout(run: str, run_id: str, extra_models: list | None = None) -> dic
     procs: list[Proc] = []
     run_dir = Path(EVAL_DIR) / run_id
     episodes = run_dir / "episodes.jsonl"
-    models = [("base", MODEL), ("warm", WARM_MERGED_DIR)] + [(eval_label(p), p) for p in (extra_models or [])]
     result: dict = {"run": run, "run_id": run_id, "verdict": "FAIL", "stage": stage, "episodes": str(episodes),
                     "models": {label: {"served": served, "status": "not run"} for label, served in models}}
     problems: list[str] = []
@@ -841,6 +922,12 @@ def eval_heldout(run: str, run_id: str, extra_models: list | None = None) -> dic
         evalset = run_dir / "evalset.jsonl"
         say(run_checked(["python", "-m", "halo_shop", "evalset", "--seed", str(spec["seed"]), "--out", str(evalset)],
                         env_t, stage, "building the evalset").strip())
+        if spec.get("evalset_ids_sha256"):  # eval-format: the very cases eval-heldout scored, or nothing runs
+            got = evalset_ids_sha256(evalset)
+            if got != spec["evalset_ids_sha256"]:
+                raise Stop(stage, "the evalset's case ids differ from eval-heldout's (sha256 %s, expected %s); the "
+                                  "models would not be scored on the same cases" % (got, spec["evalset_ids_sha256"]))
+            say("evalset case ids are eval-heldout's (sha256 %s)" % got)
 
         # Which models can run at all, decided up front so the time plan reserves time only for those.
         stage = "model_check"
@@ -849,6 +936,8 @@ def eval_heldout(run: str, run_id: str, extra_models: list | None = None) -> dic
             why = None
             if label == "warm":
                 why = warm_model_problem()
+            elif label == "format" and served == FORMAT_MERGED_DIR:
+                why = format_model_problem()
             elif served != MODEL:
                 why = model_folder_problem(served)
             if why:
@@ -857,6 +946,8 @@ def eval_heldout(run: str, run_id: str, extra_models: list | None = None) -> dic
                 say("SKIPPING %s: %s" % (label, why))
             else:
                 runnable.append((label, served))
+        if not runnable:  # nothing to score (eval-format with no control model): stop before any download or vLLM
+            raise Stop(stage, "no model to score: " + "; ".join(problems))
 
         stage = "model_download"
         say("STAGE model_download (%s; skipped if cached)" % MODEL)
@@ -990,8 +1081,9 @@ def eval_heldout(run: str, run_id: str, extra_models: list | None = None) -> dic
             skipped = ((mres.get("counts") or {}).get("train") or {}).get("skipped")
             if skipped:
                 cuts.append("%s %d of %d" % (label, skipped, mres["counts"]["train"]["planned"]))
-        print("HALO-SHOP EVAL-HELDOUT: %s | run=%s | %s | train-kind cut for time: %s | %.1f min | est $%.2f (1 GPU)%s"
-              % (result["verdict"], run_id, " | ".join(parts), ", ".join(cuts) or "none", result["minutes"],
+        # run.upper(): "HALO-SHOP EVAL-HELDOUT: ..." or "HALO-SHOP EVAL-FORMAT: ...".
+        print("HALO-SHOP %s: %s | run=%s | %s | train-kind cut for time: %s | %.1f min | est $%.2f (1 GPU)%s"
+              % (run.upper(), result["verdict"], run_id, " | ".join(parts), ", ".join(cuts) or "none", result["minutes"],
                  result["est_cost_usd"], "" if not problems else " | problems: " + "; ".join(problems)[:400]),
               flush=True)
     return result
@@ -1000,6 +1092,10 @@ def eval_heldout(run: str, run_id: str, extra_models: list | None = None) -> dic
 def _function_for(config: str):
     """(Modal function, GPU label, hard limit in seconds) for a run."""
     spec = RUNS[config]
+    if config == "format-sft":
+        return format_sft, SFT_GPU, FORMAT_SFT_TIMEOUT_SECONDS
+    if config == "eval-format":
+        return eval_format, EVAL_GPU, EVAL_FORMAT_TIMEOUT_SECONDS
     if spec.get("eval"):
         return eval_heldout, EVAL_GPU, EVAL_TIMEOUT_SECONDS
     if spec.get("sft"):
@@ -1032,6 +1128,25 @@ def _local_warm_check(fatal: bool = True) -> None:
                          "wait for 'HALO-SHOP WARM-SFT: PASS'. Nothing was billed." % (rel, WARM_MARKER, VOLUME_NAME))
 
 
+def _local_format_check() -> None:
+    """Before asking Modal for a GPU (eval-format): is format-sft's marker on the volume? Missing: stop, plainly.
+    A listing error only warns (the container checks again, before any download or vLLM start)."""
+    rel = FORMAT_MERGED_DIR[len(VOLUME_MOUNT) + 1:]
+    try:
+        names = {Path(e.path).name for e in outputs.listdir(rel)}
+    except Exception as e:
+        if type(e).__name__ == "NotFoundError":
+            names = set()
+        else:
+            print("halo-shop: could not list %s on the %s volume (%s); the container will check." % (
+                rel, VOLUME_NAME, type(e).__name__))
+            return
+    if FORMAT_MARKER not in names:
+        raise SystemExit("halo-shop: STOPPED before starting anything on Modal: the control model is missing (%s has "
+                         "no %s on the %s volume). Run `modal run modal_app.py --config format-sft` first and wait "
+                         "for 'HALO-SHOP FORMAT-SFT: PASS'. Nothing was billed." % (rel, FORMAT_MARKER, VOLUME_NAME))
+
+
 def _eval_extra_models(text: str) -> list[str]:
     """Extra model folders for eval-heldout: comma-separated absolute paths on the outputs volume."""
     folders = [f.strip().rstrip("/") for f in text.split(",") if f.strip()]
@@ -1052,11 +1167,13 @@ def main(config: str = "smoke", gpu_wait_minutes: int = GPU_WAIT_MINUTES, extra_
         raise SystemExit("--config must be one of %s" % sorted(RUNS))
     fn, gpu_label, limit_s = _function_for(config)
     extras = _eval_extra_models(extra_models or os.environ.get(EVAL_EXTRA_MODELS_ENV, ""))
-    if extras and not RUNS[config].get("eval"):
+    if extras and config != "eval-heldout":
         raise SystemExit("--extra-models (or %s) applies only to --config eval-heldout" % EVAL_EXTRA_MODELS_ENV)
     if RUNS[config].get("warm"):
         _local_warm_check()
-    if RUNS[config].get("eval"):
+    if config == "eval-format":
+        _local_format_check()
+    elif RUNS[config].get("eval"):
         _local_warm_check(fatal=False)
     run_id = "%s-%s" % (config, time.strftime("%Y%m%d-%H%M%S"))
     status = modal.Dict.from_name(STATUS_DICT_NAME, create_if_missing=True)
