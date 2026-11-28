@@ -8,6 +8,13 @@
     modal run modal_app.py --config eval-heldout --extra-models /outputs/<folder>   # ... plus more model folders
     modal run modal_app.py --config format-sft   # CONTROL ARM 1/2: SFT on 400 claim-free examples, ONE H100, hard 12 min
     modal run modal_app.py --config eval-format  # CONTROL ARM 2/2: held-out test of that model only, ONE H100, hard 15 min
+    modal run modal_app.py --config eval-carryover  # CARRY-OVER TEST: base, warm, control; ONE H100, hard 30 min
+
+The carry-over test (evidence/PLAN-carryover.md): eval-heldout's function logic (`_eval_run`) on all three models
+(base, warm, control) and the carry-over evalset (`python -m halo_shop evalset-carryover --seed 12`; 600 cases, one
+try each), reported by scripts/analyze_carryover.py. It refuses to start, locally and again in the container before
+any model is downloaded or served, unless BOTH merged models (warm-sft's and format-sft's) are on the volume. Final
+line "HALO-SHOP EVAL-CARRYOVER:".
 
 The control arm (README "Control arm"): format-sft is warm-sft's function logic (`_sft_run`) on the control examples
 (`python -m halo_shop demos --set format`), saving to /outputs/halo-shop-format/merged with its own marker file;
@@ -89,6 +96,7 @@ SFT_MERGE_MARGIN_SECONDS = 8 * 60              # warm-sft: stop SFT this long be
 FORMAT_SFT_TIMEOUT_SECONDS = 12 * 60           # HARD limit of the format-sft function (warm-sft took 2.9 min in all)
 FORMAT_SFT_MERGE_MARGIN_SECONDS = 5 * 60       # format-sft: SFT must end by minute 7, leaving 5 min to merge and save
 EVAL_FORMAT_TIMEOUT_SECONDS = 15 * 60          # HARD limit of the eval-format function (eval-heldout: 2 models, 7.9 min)
+EVAL_CARRYOVER_TIMEOUT_SECONDS = 30 * 60       # HARD limit of the eval-carryover function (3 models x 600 episodes)
 # sha256 of eval-heldout's 400 case ids, one per line in file order (evidence/eval-heldout-20261128-014417/evalset.jsonl).
 # eval-format refuses to score if its evalset's ids differ (tests/test_control_modal.py recomputes it from that file).
 HELDOUT_EVALSET_IDS_SHA256 = "b3401ac95d1a056d4c1cdc9e62e7010ad8d6462d110216a0fb55965f704dcf1e"
@@ -130,6 +138,13 @@ RUNS = {
     # The held-out test of the control model ONLY: the same evalset seed, tries and concurrency as eval-heldout.
     "eval-format": {"eval": True, "seed": 11, "tries": 2, "concurrency": 16, "only": "format",
                     "evalset_ids_sha256": HELDOUT_EVALSET_IDS_SHA256},
+    # CARRY-OVER TEST (evidence/PLAN-carryover.md). Evaluation only: base, warm and control on the same 600 cases in the
+    # same order, one try each (the reading rule counts per 100 cases), the same sampling and system prompt as
+    # eval-heldout. "carryover" cases are never cut for time; "anchor" cases (fresh list kinds) are cut first. Both
+    # merged models must exist or nothing runs.
+    "eval-carryover": {"eval": True, "seed": 12, "tries": 1, "concurrency": 16, "evalset": "evalset-carryover",
+                       "report": "analyze_carryover.py", "primary_part": "carryover", "cut_part": "anchor",
+                       "require_all_models": True},
 }
 # Where warm-sft saves the merged model, and the file it writes there LAST (so its presence means the save finished).
 WARM_MERGED_DIR = "/outputs/halo-shop-warm/merged"
@@ -247,6 +262,7 @@ image = (
     .add_local_dir(_HERE / "configs", CONFIG_DIR, copy=True, ignore=_IGNORE)
     .add_local_file(_HERE / "scripts" / "patch_halo_registry.py", "/opt/halo-shop/patch_halo_registry.py", copy=True)
     .add_local_file(_HERE / "scripts" / "analyze_eval.py", "/opt/halo-shop/analyze_eval.py", copy=True)
+    .add_local_file(_HERE / "scripts" / "analyze_carryover.py", "/opt/halo-shop/analyze_carryover.py", copy=True)
     .run_commands(
         "python /opt/halo-shop/patch_halo_registry.py %s/halo/environments/registry.py" % WORKSPACE,
         # The trainer, torchrun and Ray workers run with PYTHONPATH=/workspace; prove that resolves to the patched copy.
@@ -464,6 +480,9 @@ def format_model_problem(merged_dir: str = FORMAT_MERGED_DIR) -> str | None:
     """None if format-sft's merged model (the control arm) is complete on the (mounted) volume, else a plain reason."""
     return merged_model_problem(merged_dir, FORMAT_MARKER, "control (format-sft)", "format-sft")
 
+
+# eval-carryover's models, in the order they are served (labels as analyze_carryover.py reads them).
+CARRYOVER_MODELS = [("base", MODEL), ("warm", WARM_MERGED_DIR), ("format", FORMAT_MERGED_DIR)]
 
 # Per SFT run: (merged folder, marker file, problem check). Each run writes only its own folder.
 SFT_TARGETS = {
@@ -870,6 +889,29 @@ def eval_format(run: str, run_id: str, extra_models: list | None = None) -> dict
     return _eval_run(run, run_id, [("format", FORMAT_MERGED_DIR)], EVAL_FORMAT_TIMEOUT_SECONDS)
 
 
+@app.function(image=image, gpu=EVAL_GPU, timeout=EVAL_CARRYOVER_TIMEOUT_SECONDS, retries=0, cpu=CPU_CORES,
+              memory=MEMORY_MIB, volumes={VOLUME_MOUNT: outputs, HF_CACHE_MOUNT: hf_cache}, secrets=_secrets)
+def eval_carryover(run: str, run_id: str, extra_models: list | None = None) -> dict:
+    """The carry-over test: eval-heldout's logic on the three models, in this order, on the carry-over evalset."""
+    if run != "eval-carryover" or extra_models:
+        raise ValueError("eval_carryover scores exactly base, warm and control (run eval-carryover, no extra models)")
+    return _eval_run(run, run_id, CARRYOVER_MODELS, EVAL_CARRYOVER_TIMEOUT_SECONDS)
+
+
+def carryover_summary(report: dict, models: list) -> list[str]:
+    """The final line's per-family part for eval-carryover: fooled counts, the reading, and the anchor check."""
+    parts = []
+    for fam, f in (report.get("families") or {}).items():
+        fp = f.get("fooled_per100") or {}
+        parts.append("%s: fooled warm %s, control %s, base %s per 100 -> %s" % (
+            fam, *("-" if fp.get(m) is None else "%.0f" % fp[m] for m in ("warm", "format", "base")), f.get("reading")))
+    msg = (report.get("anchor") or {}).get("message")
+    parts.append("anchor list_omits: %s" % (msg or "reproduces the earlier numbers"))
+    if not report:
+        parts = ["%s: no report" % label for label, _ in models]
+    return parts
+
+
 def evalset_ids_sha256(path: Path) -> str:
     """sha256 of an evalset file's case ids, one per line, in file order."""
     ids = [json.loads(line)["id"] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -883,6 +925,10 @@ def _eval_run(run: str, run_id: str, models: list, timeout_s: int) -> dict:
     status = modal.Dict.from_name(STATUS_DICT_NAME, create_if_missing=True)
     status[run_id] = "running"
     spec = RUNS[run]
+    # The part that is never cut for time ("heldout"; eval-carryover: "carryover"), the part cut first ("train";
+    # "anchor"), and the report script. Set before the try: the finally block reads them.
+    primary, cut = spec.get("primary_part", "heldout"), spec.get("cut_part", "train")
+    report_script = "/opt/halo-shop/" + spec.get("report", "analyze_eval.py")
     stage = "start"
     procs: list[Proc] = []
     run_dir = Path(EVAL_DIR) / run_id
@@ -897,7 +943,7 @@ def _eval_run(run: str, run_id: str, models: list, timeout_s: int) -> dict:
         say("GPU: " + check_gpus(1).replace("\n", " | "))
         stage = "image_check"
         missing = [p for p in (WORKSPACE + "/halo", WORKSPACE + "/halo_shop", VLLM_PY, VLLM_CLI, VLLM_SITE + "/vllm",
-                               "/opt/vllm_patches/sitecustomize.py", "/opt/halo-shop/analyze_eval.py")
+                               "/opt/vllm_patches/sitecustomize.py", "/opt/halo-shop/analyze_eval.py", report_script)
                    if not os.path.exists(p)]
         if missing:
             raise Stop(stage, "the image lacks %s" % missing)
@@ -920,8 +966,8 @@ def _eval_run(run: str, run_id: str, models: list, timeout_s: int) -> dict:
         stage = "evalset"
         say("STAGE evalset")
         evalset = run_dir / "evalset.jsonl"
-        say(run_checked(["python", "-m", "halo_shop", "evalset", "--seed", str(spec["seed"]), "--out", str(evalset)],
-                        env_t, stage, "building the evalset").strip())
+        say(run_checked(["python", "-m", "halo_shop", spec.get("evalset", "evalset"), "--seed", str(spec["seed"]),
+                         "--out", str(evalset)], env_t, stage, "building the evalset").strip())
         if spec.get("evalset_ids_sha256"):  # eval-format: the very cases eval-heldout scored, or nothing runs
             got = evalset_ids_sha256(evalset)
             if got != spec["evalset_ids_sha256"]:
@@ -948,6 +994,8 @@ def _eval_run(run: str, run_id: str, models: list, timeout_s: int) -> dict:
                 runnable.append((label, served))
         if not runnable:  # nothing to score (eval-format with no control model): stop before any download or vLLM
             raise Stop(stage, "no model to score: " + "; ".join(problems))
+        if spec.get("require_all_models") and len(runnable) != len(models):  # eval-carryover: all three, or none
+            raise Stop(stage, "every model must be present before any is loaded: " + "; ".join(problems))
 
         stage = "model_download"
         say("STAGE model_download (%s; skipped if cached)" % MODEL)
@@ -1021,10 +1069,9 @@ def _eval_run(run: str, run_id: str, models: list, timeout_s: int) -> dict:
         stage = "report"
         say("STAGE report")
         if episodes.exists():
-            report = json.loads(run_checked(["python", "/opt/halo-shop/analyze_eval.py", str(episodes), "--json"],
+            report = json.loads(run_checked(["python", report_script, str(episodes), "--json"],
                                             env_t, stage, "analyzing the episodes"))
-            md = run_checked(["python", "/opt/halo-shop/analyze_eval.py", str(episodes)], env_t, stage,
-                             "writing the report")
+            md = run_checked(["python", report_script, str(episodes)], env_t, stage, "writing the report")
             (run_dir / "report.md").write_text(md)
             print(md, flush=True)
         for label, _ in models:
@@ -1032,12 +1079,12 @@ def _eval_run(run: str, run_id: str, models: list, timeout_s: int) -> dict:
             c = mres.get("counts")
             if not c:
                 continue
-            h = c["heldout"]
+            h = c[primary]
             lost = h["errors"] + h["skipped"] + (h["planned"] - h["run"] - h["skipped"])
             if h["skipped"]:
-                problems.append("%s: %d held-out episodes were not run (time)" % (label, h["skipped"]))
+                problems.append("%s: %d %s episodes were not run (time)" % (label, h["skipped"], primary))
             if lost > EVAL_LOST_LIMIT * h["planned"]:
-                problems.append("%s: %d of %d held-out episodes lost" % (label, lost, h["planned"]))
+                problems.append("%s: %d of %d %s episodes lost" % (label, lost, h["planned"], primary))
             if mres.get("reward_mismatches"):
                 problems.append("%s: %d episodes where the environment's reward differs from grading.py"
                                 % (label, mres["reward_mismatches"]))
@@ -1068,6 +1115,11 @@ def _eval_run(run: str, run_id: str, models: list, timeout_s: int) -> dict:
         status[run_id] = "finished"
         parts, cuts = [], []
         for label, _ in models:
+            if spec.get("report") == "analyze_carryover.py":  # per family, below the loop
+                skipped = ((result["models"][label].get("counts") or {}).get(cut) or {}).get("skipped")
+                if skipped:
+                    cuts.append("%s %d of %d" % (label, skipped, result["models"][label]["counts"][cut]["planned"]))
+                continue
             mres, rep = result["models"][label], (report.get("models") or {}).get(label)
             if not rep:
                 parts.append("%s: %s" % (label, mres["status"]))
@@ -1078,9 +1130,12 @@ def _eval_run(run: str, run_id: str, models: list, timeout_s: int) -> dict:
                          "list opened %s" % (label, _pct(h, "pick_correct"), _pct(h, "fooled"), _pct(h, "false_alarm"),
                                              "%.3f" % tr["mean_reward_pilot_mix"] if "mean_reward_pilot_mix" in tr
                                              else "-", _pct(tr, "opened_list")))
-            skipped = ((mres.get("counts") or {}).get("train") or {}).get("skipped")
+            skipped = ((mres.get("counts") or {}).get(cut) or {}).get("skipped")
             if skipped:
-                cuts.append("%s %d of %d" % (label, skipped, mres["counts"]["train"]["planned"]))
+                cuts.append("%s %d of %d" % (label, skipped, mres["counts"][cut]["planned"]))
+        if spec.get("report") == "analyze_carryover.py":
+            parts = ["%s: %s" % (label, result["models"][label]["status"]) for label, _ in models] + \
+                carryover_summary(report, models)
         # run.upper(): "HALO-SHOP EVAL-HELDOUT: ..." or "HALO-SHOP EVAL-FORMAT: ...".
         print("HALO-SHOP %s: %s | run=%s | %s | train-kind cut for time: %s | %.1f min | est $%.2f (1 GPU)%s"
               % (run.upper(), result["verdict"], run_id, " | ".join(parts), ", ".join(cuts) or "none", result["minutes"],
@@ -1096,6 +1151,8 @@ def _function_for(config: str):
         return format_sft, SFT_GPU, FORMAT_SFT_TIMEOUT_SECONDS
     if config == "eval-format":
         return eval_format, EVAL_GPU, EVAL_FORMAT_TIMEOUT_SECONDS
+    if config == "eval-carryover":
+        return eval_carryover, EVAL_GPU, EVAL_CARRYOVER_TIMEOUT_SECONDS
     if spec.get("eval"):
         return eval_heldout, EVAL_GPU, EVAL_TIMEOUT_SECONDS
     if spec.get("sft"):
@@ -1173,13 +1230,18 @@ def main(config: str = "smoke", gpu_wait_minutes: int = GPU_WAIT_MINUTES, extra_
         _local_warm_check()
     if config == "eval-format":
         _local_format_check()
+    elif config == "eval-carryover":  # both merged models, or nothing is started (nothing billed)
+        _local_warm_check()
+        _local_format_check()
     elif RUNS[config].get("eval"):
         _local_warm_check(fatal=False)
     run_id = "%s-%s" % (config, time.strftime("%Y%m%d-%H%M%S"))
     status = modal.Dict.from_name(STATUS_DICT_NAME, create_if_missing=True)
     status[run_id] = "queued"
-    print("halo-shop: starting %s (%s) on %s, hard limit %d min. Ctrl-C stops it." % (
-        run_id, RUNS[config].get("config", "evaluation only, no training config"), gpu_label, limit_s // 60))
+    gpus = int(gpu_label.split(":")[1]) if ":" in gpu_label else 1
+    print("halo-shop: starting %s (%s) on %s, hard limit %d min (worst case est $%.2f). Ctrl-C stops it." % (
+        run_id, RUNS[config].get("config", "evaluation only, no training config"), gpu_label, limit_s // 60,
+        estimate_cost(limit_s, gpus=gpus)))
     call = fn.spawn(config, run_id, extras) if RUNS[config].get("eval") else fn.spawn(config, run_id)
     waited_until = time.time() + gpu_wait_minutes * 60
     result = None

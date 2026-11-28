@@ -141,5 +141,6 @@ def test_modal_app_imports_and_every_run_has_a_function():
         fn, gpu, limit = modal_app._function_for(name)
         assert limit in (modal_app.TIMEOUT_SECONDS, modal_app.PILOT_WARM_TIMEOUT_SECONDS,
                          modal_app.SFT_TIMEOUT_SECONDS, modal_app.EVAL_TIMEOUT_SECONDS,
-                         modal_app.FORMAT_SFT_TIMEOUT_SECONDS, modal_app.EVAL_FORMAT_TIMEOUT_SECONDS), name
+                         modal_app.FORMAT_SFT_TIMEOUT_SECONDS, modal_app.EVAL_FORMAT_TIMEOUT_SECONDS,
+                         modal_app.EVAL_CARRYOVER_TIMEOUT_SECONDS), name
     assert modal_app.SFT_TARGETS["format-sft"][0] == modal_app.FORMAT_MERGED_DIR

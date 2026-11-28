@@ -88,7 +88,9 @@ def _functions():
 def test_each_run_has_its_own_hard_limit_on_its_modal_function():
     f = _functions()
     # eval_heldout: tests/test_eval_modal.py; format_sft, eval_format (the control arm): tests/test_control_modal.py
-    assert set(f) == {"train", "train_pilot_warm", "warm_sft", "eval_heldout", "format_sft", "eval_format"}
+    # eval_carryover (the carry-over test): tests/test_carryover_modal.py
+    assert set(f) == {"train", "train_pilot_warm", "warm_sft", "eval_heldout", "format_sft", "eval_format",
+                      "eval_carryover"}
     assert f["train"]["timeout"] == "TIMEOUT_SECONDS" and f["train"]["gpu"] == "GPU"
     assert f["train_pilot_warm"]["timeout"] == "PILOT_WARM_TIMEOUT_SECONDS" and f["train_pilot_warm"]["gpu"] == "GPU"
     assert f["warm_sft"]["timeout"] == "SFT_TIMEOUT_SECONDS" and f["warm_sft"]["gpu"] == "SFT_GPU"

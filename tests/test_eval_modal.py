@@ -67,8 +67,10 @@ def test_extra_models_option():
 
 
 def test_existing_runs_unchanged():
-    # The control arm's runs (format-sft, eval-format) are new; tests/test_control_modal.py checks them.
-    assert {k: v for k, v in M["RUNS"].items() if k not in ("eval-heldout", "format-sft", "eval-format")} == {
+    # The control arm's runs (format-sft, eval-format) are new; tests/test_control_modal.py checks them. The carry-over
+    # run (eval-carryover) is checked in tests/test_carryover_modal.py.
+    assert {k: v for k, v in M["RUNS"].items()
+            if k not in ("eval-heldout", "format-sft", "eval-format", "eval-carryover")} == {
         "smoke": {"config": "configs/smoke.yaml", "rows": 16, "seed": 1, "split": "train"},
         "train": {"config": "configs/train.yaml", "rows": 2000, "seed": 1, "split": "train"},
         "pilot": {"config": "configs/pilot.yaml", "rows": 160, "seed": 1, "split": "train"},
