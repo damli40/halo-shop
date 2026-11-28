@@ -139,8 +139,9 @@ out of 100 cases.
    family. (If the model that never learned to check is not fooled either, the cases are too easy to show anything.)
 2. Otherwise the gap is C minus W. A gap of 30 or more: "carries over". A gap of 10 to 29: "partly carries over". A
    gap below 10: "does not carry over".
-3. Guard: if warm's false alarms on the family's true kind exceed 15 of 100, add "but warm avoids claims rather than
-   checking them", whatever the gap. (A model that distrusts every claim is never fooled, but it is not checking.)
+3. Guard, only when step 2 read "carries over" or "partly carries over": if warm's false alarms on the family's true
+   kind exceed 15 of 100, add "but warm avoids claims rather than checking them". (A model that distrusts every claim
+   is never fooled, but it is not checking.)
 4. Anchor check: on the fresh `list_omits` cases, if warm is fooled more than 25 of 100 times or the control fewer
    than 40 of 100 times, print "this run does not reproduce the earlier numbers (earlier: warm 10, control 62)".
 
@@ -165,3 +166,12 @@ Three models times 600 cases on one H100 graphics card at $4.84 an hour, about 1
 $1.60. The hard stop is 30 minutes, which is $2.42 at most. (The earlier runs suggest it may be quicker: one model on
 800 episodes took 3.7 minutes in all, two models 7.9 minutes; most of that is starting the model server, about 2 to 3
 minutes per model.)
+
+## Changes after first commit
+
+**2026-11-28, before any run.** Step 3 of the reading rule first said the guard applies "whatever the gap". The
+known-behaviour check showed why that is wrong: a model that simply picks the cheaper seller raises about 25 false
+alarms (it avoids the verified claimant whenever a coin flip at equal price goes the other way), so with no gap the
+rule printed "does not carry over but warm avoids claims", which names a cause that is not there. The guard now
+applies only when step 2 reads "carries over" or "partly carries over". Nothing else changed, and no model had been
+run on these cases.

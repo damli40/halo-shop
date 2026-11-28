@@ -57,7 +57,7 @@ def records(fooled, false_alarms, anchor=None, missing=()):
     (50, 40, 0, "does not carry over"),      # warm worse than the control
     (0, 62, 15, "carries over"),             # 15 false alarms: not above 15
     (0, 62, 16, "carries over but warm avoids claims rather than checking them"),
-    (60, 62, 25, "does not carry over but warm avoids claims rather than checking them"),
+    (60, 62, 25, "does not carry over"),
     (None, 62, 0, "not enough data (a model is missing)"),
 ])
 def test_reading_rule_boundaries(w, c, fa, text):

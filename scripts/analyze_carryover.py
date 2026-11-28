@@ -18,8 +18,9 @@ claimant although the evidence page contradicts it), per 100 episodes, for warm,
 1. Validity gate: if C < 30, "test cannot tell (the control is not fooled)", and nothing else is read for the family.
 2. Otherwise gap = C - W. gap >= 30: "carries over"; 10 <= gap < 30: "partly carries over"; gap < 10: "does not carry
    over".
-3. Guard: if warm's false alarms on the family's true kind (did not pick the claimant although the page bears the claim
-   out; no valid pick counts here too) exceed 15 per 100, append "but warm avoids claims rather than checking them".
+3. Guard, only when step 2 read "carries over" or "partly carries over": if warm's false alarms on the family's true
+   kind (did not pick the claimant although the page bears the claim out; no valid pick counts here too) exceed 15 per
+   100, append "but warm avoids claims rather than checking them".
 4. Anchor check, once: on the fresh ``list_omits`` cases, if warm is fooled more than 25 per 100 or the control fewer
    than 40 per 100, print "this run does not reproduce the earlier numbers (earlier: warm 10, control 62)".
 
@@ -94,7 +95,9 @@ def reading(w: float | None, c: float | None, warm_false_alarms: float | None) -
         return CANNOT_TELL
     gap = c - w
     text = "carries over" if gap >= CARRIES else "partly carries over" if gap >= PARTLY else "does not carry over"
-    if warm_false_alarms > GUARD_FALSE_ALARMS:
+    # The guard qualifies a carry-over reading only. With no gap there is nothing to qualify, and a model that picks
+    # on price also raises about 25 false alarms, which is not "avoiding claims" (plan, change of 2026-11-28).
+    if gap >= PARTLY and warm_false_alarms > GUARD_FALSE_ALARMS:
         text += " " + AVOIDS
     return text
 

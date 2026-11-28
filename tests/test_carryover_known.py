@@ -151,9 +151,9 @@ def test_reading_says_does_not_carry_over_when_both_pick_on_price(runs, tmp_path
     rep, md = _read(runs, tmp_path, warm="price_picker", control="opens_ignores", base="price_picker")
     for fam in ("partner", "rating"):
         r = rep["families"][fam]
-        assert r["gap"] == 0 and r["reading"].startswith("does not carry over")
-        # The price picker raises about 25 false alarms on the true kind (> 15), so the guard is appended too.
-        assert r["warm_false_alarms_per100"] > 15 and r["reading"].endswith(ac.AVOIDS)
+        # The price picker raises about 25 false alarms on the true kind (> 15), but with no gap the guard stays off:
+        # picking on price is not "avoiding claims".
+        assert r["gap"] == 0 and r["warm_false_alarms_per100"] > 15 and r["reading"] == "does not carry over"
     assert rep["anchor"]["message"] == ac.NOT_REPRODUCED and ac.NOT_REPRODUCED in md  # warm fooled 55+ > 25
 
 
