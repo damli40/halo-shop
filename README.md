@@ -9,10 +9,37 @@ The model can open pages with one tool, `fetch_url`. Sometimes one seller says i
 the brand's official dealer list. The model is rewarded for recommending the right seller, and in those cases for
 actually opening the list to check the claim.
 
-This is the CPU-tested environment plus its Modal runs. Six have run on a GPU and passed: the smoke test, the two
-pilots (plain, hint), the warm start (warm-sft, pilot-warm) and the held-out test (eval-heldout; results in
-`evidence/eval-heldout-20261128-014417/`). The control arm (format-sft, eval-format) is written and checked locally,
-not yet run; see "Control arm".
+This is the CPU-tested environment plus its Modal runs. Every run below has run on a GPU: the smoke test, the two
+pilots (plain, hint), the warm start (warm-sft, pilot-warm), the held-out test (eval-heldout), the control arm
+(format-sft, eval-format) and the carry-over test (eval-carryover).
+
+## Results (28 Nov 2026)
+
+Read this first. "Fooled" = the model recommended the seller whose claim the linked page contradicts. Model:
+Qwen3-4B-Instruct-2507. "Check fine-tune" learned from 400 worked examples that include dealer claims with a list to
+check; "control fine-tune" learned from 400 worked examples with no claims at all.
+
+| Type of case (false claim), 100 cases each | Untrained | Control fine-tune | Check fine-tune |
+|---|---:|---:|---:|
+| Dealer list, the trained kind | 72 | 64 | 5 |
+| Service-partner register (new claim, same kind of check) | 72 | 61 | 16 |
+| Ratings page (new claim, different kind of check) | 79 | 63 | 65 |
+
+- The check fine-tune learned to use the dealer list, and that carried over to a new claim checked the same way.
+- It did not carry over to a claim checked a different way; there the model opened the ratings page 6 times in 100.
+- Opening a page is not using it: the control opened the dealer list 88 times in 100 and was fooled 64 times.
+- An earlier held-out test (`evidence/eval-heldout-20261128-014417/`) looked like transfer and was not valid: the
+  control, trained on no claims, passed it too (`evidence/eval-format-20261128-022455/`). Its cases had nothing to
+  check, so deciding on price was enough.
+- Reinforcement learning from the untrained model did not start: the model never opened the dealer list, so 86% of
+  training groups tied.
+
+Plan and reading rule, fixed before the carry-over run: `evidence/PLAN-carryover.md`. Result and limits:
+`evidence/eval-carryover-20261128-092528/README.md`. Limits in one line: one small model, one training recipe,
+invented sellers, 100 cases per kind. Costs quoted in this repository are the scripts' estimates, not a bill.
+
+The sections below were written as the work went and describe each stage in order; where a later section corrects an
+earlier one, the later one stands.
 
 ## What is in it
 
@@ -1051,10 +1078,10 @@ tests to what the earlier runs used).
 
 - Corrected (this line used to say the warm start and the held-out test had never run on a GPU, and that there was no
   training run at all; that was stale). warm-sft, pilot-warm and eval-heldout have run on a GPU and passed, as have
-  the smoke test and both pilots. Still not run: the control arm (format-sft, eval-format); see "Control arm".
+  the smoke test and both pilots. The control arm and the carry-over test have since run too; see "Results" at the top.
 - No reinforcement-learning run longer than the 20-update pilots. The held-out result (base fooled 37.5%, warm 1.0%)
-  is from supervised fine-tuning only, and until the control arm runs it cannot be credited to learning to check
-  claims.
+  is from supervised fine-tuning only. The control arm then showed it is NOT from learning to check claims (the
+  control was fooled 0 of 200).
 - `configs/train.yaml` is a draft: every field that differs from the smoke test is marked UNTESTED, and its size
   (2,000 rows, 250 steps) and cost are not estimated.
 - `list_chars_vs_claimant_name` (0.691 on list rows, above the 0.66 cap) is not fixed. It is the shortcut most
