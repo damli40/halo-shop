@@ -86,3 +86,14 @@ def test_new_files_hold_no_home_paths_or_keys():
         text = (ROOT / p).read_text()
         assert "/Users/" not in text and "/home/" not in text, p
         assert not re.search(r"(sk-[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|ak-[A-Za-z0-9]{20,})", text), p
+
+
+def test_main_start_line_works_for_runs_without_a_training_config():
+    """The eval run has no "config" key. main() once indexed it and died locally before starting anything."""
+    import inspect
+    import modal_app
+    src = inspect.getsource(modal_app)
+    start = src.index("def main(")
+    assert 'RUNS[config]["config"]' not in src[start:]
+    for name, spec in modal_app.RUNS.items():
+        assert spec.get("eval") or "config" in spec, name

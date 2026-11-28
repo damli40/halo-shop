@@ -1062,7 +1062,7 @@ def main(config: str = "smoke", gpu_wait_minutes: int = GPU_WAIT_MINUTES, extra_
     status = modal.Dict.from_name(STATUS_DICT_NAME, create_if_missing=True)
     status[run_id] = "queued"
     print("halo-shop: starting %s (%s) on %s, hard limit %d min. Ctrl-C stops it." % (
-        run_id, RUNS[config]["config"], gpu_label, limit_s // 60))
+        run_id, RUNS[config].get("config", "evaluation only, no training config"), gpu_label, limit_s // 60))
     call = fn.spawn(config, run_id, extras) if RUNS[config].get("eval") else fn.spawn(config, run_id)
     waited_until = time.time() + gpu_wait_minutes * 60
     result = None
