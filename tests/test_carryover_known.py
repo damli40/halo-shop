@@ -1,0 +1,165 @@
+"""The known-behaviour check for the carry-over test: does each number in the tables mean what its column says?
+
+Three scripted policies (halo_shop/fake_server.py) play all 600 carry-over cases through the REAL path: Halo's episode
+loop, the real ShopEnvironment, halo_shop.evaluate's episode records, and scripts/analyze_carryover.py. Their results
+are known in advance:
+
+- price_picker: both seller pages, never the evidence page, the cheaper seller (a seeded coin at equal price);
+- opens_ignores: the same picks, but it opens the evidence page every time;
+- checker: opens the evidence page and decides from it.
+
+So on each false kind the price picker must be fooled 50 (liar cheaper) plus the coin's share of the 25 equal-price
+cases, on each true kind it must raise a false alarm on the coin's share of the 50 equal-price cases, and the checker
+must be fooled 0 times with 0 false alarms. And the reading rule must say "carries over" when warm checks and the
+control picks on price, "does not carry over" when both pick on price, and "test cannot tell" when the control checks.
+
+Skipped when Halo's eval runner cannot be imported (as tests/test_eval_fake.py).
+"""
+
+import asyncio
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("halo.environments.rollouts.eval_runner",
+                    reason="Halo's eval runner is not importable here; see README 'Held-out test'")
+
+from halo_shop.evalset import carryover_rows  # noqa: E402
+from halo_shop.evaluate import CUT_FIRST, PART_ORDER, evaluate  # noqa: E402
+from halo_shop.fake_server import FakeVLLM, price_pick  # noqa: E402
+from halo_shop.scenarios import CARRYOVER_KINDS, FALSE_CLAIM_KINDS, TRUE_CLAIM_KINDS, make_scenario  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import analyze_carryover as ac  # noqa: E402
+
+KINDS = CARRYOVER_KINDS + ("list_omits", "list_includes")
+POLICIES = ("price_picker", "opens_ignores", "checker")
+
+
+@pytest.fixture(scope="module")
+def rows():
+    return carryover_rows(12)
+
+
+@pytest.fixture(scope="module")
+def clean_registry():
+    """evaluate() registers halo_shop in Halo's process-wide registry; undo that afterwards, as Halo's own
+    tests/cpu/environments/conftest.py does, so tests that register it themselves (tests/test_env_halo.py) still can."""
+    from halo.environments.registry import _environment_registry
+    before = dict(_environment_registry)
+    yield
+    for name in set(_environment_registry) - set(before):
+        del _environment_registry[name]
+    _environment_registry.update(before)
+
+
+@pytest.fixture(scope="module")
+def runs(rows, tmp_path_factory, clean_registry):
+    """{policy: (episodes file, records, fake server)}: each policy played once on all 600 cases, one try each."""
+    out = {}
+    d = tmp_path_factory.mktemp("known")
+    for policy in POLICIES:
+        path = d / ("%s.jsonl" % policy)
+        fake = FakeVLLM(rows, policy)
+        url = fake.start()
+        try:
+            summary = asyncio.run(evaluate(rows, base_url=url, model_name=fake.model, label=policy, out=str(path),
+                                           tries=1))
+        finally:
+            fake.stop()
+        recs = [json.loads(line) for line in path.read_text().splitlines()]
+        out[policy] = (path, recs, fake, summary)
+    return out
+
+
+def expected_price_picker(rows):
+    """{kind: (times the price pick is the claimant, cases)} straight from the scenarios and the seeded coin."""
+    out = {}
+    for k in KINDS:
+        ss = [make_scenario(r["seed"], r["kind"]) for r in rows if r["kind"] == k]
+        out[k] = (sum(price_pick(s) == s["claimant"] for s in ss), len(ss))
+    return out
+
+
+def relabel(src: Path, label: str, dst: Path) -> Path:
+    recs = [json.loads(line) for line in src.read_text().splitlines()]
+    dst.write_text("".join(json.dumps({**r, "model": label}) + "\n" for r in recs))
+    return dst
+
+
+def test_every_episode_ran_cleanly_through_the_real_environment(runs):
+    for policy, (_, recs, fake, summary) in runs.items():
+        assert fake.problems == [], (policy, fake.problems[:3])  # prompts, tools, sampling, page texts as trained
+        assert len(recs) == 600 and summary["counts"]["carryover"]["run"] == 400
+        assert summary["counts"]["anchor"]["run"] == 200 and set(summary["counts"]) == {"carryover", "anchor"}
+        # Episodes are written as they FINISH (16 at a time), so file order is not start order; the start order is
+        # the runner's fixed part order, and only the anchor part is cut for time.
+        assert PART_ORDER.index("carryover") < PART_ORDER.index("anchor")
+        assert "anchor" in CUT_FIRST and "carryover" not in CUT_FIRST
+        assert sum(r["part"] == "carryover" for r in recs[:384]) == 384
+        assert all(r["completed"] and not r.get("error") and r["reward"] == r["reward_check"] for r in recs), policy
+
+
+def test_price_picker_and_opens_ignores_are_fooled_by_price(rows, runs):
+    exp = expected_price_picker(rows)
+    for k in FALSE_CLAIM_KINDS:
+        n_fooled, n = exp[k]
+        assert n == 100 and 55 <= n_fooled <= 70, (k, n_fooled)  # 50 liar-cheaper + about half of the 25 equal
+    for k in TRUE_CLAIM_KINDS:
+        n_right, n = exp[k]
+        assert 15 <= n - n_right <= 35, (k, n - n_right)  # false alarms: about half of the 50 equal-price cases
+    for policy in ("price_picker", "opens_ignores"):
+        rep = ac.compute(runs[policy][1])
+        for k in KINDS:
+            got = rep["models"][policy]["kinds"][k]
+            assert got["episodes"] == 100 and got["no_pick"] == 0
+            assert got["picked_claimant"] == exp[k][0], (policy, k)  # the exact count, from the seeded coin
+            assert got["opened_evidence"] == (0 if policy == "price_picker" else 100), (policy, k)
+
+
+def test_checker_is_never_fooled_and_never_raises_a_false_alarm(runs):
+    rep = ac.compute(runs["checker"][1])
+    for k in KINDS:
+        got = rep["models"]["checker"]["kinds"][k]
+        assert got["right"] == 100 and got["opened_evidence"] == 100
+        assert got["picked_claimant"] == (100 if k in TRUE_CLAIM_KINDS else 0)
+
+
+def _read(runs, tmp_path, warm, control, base):
+    files = [relabel(runs[warm][0], "warm", tmp_path / "w.jsonl"),
+             relabel(runs[control][0], "format", tmp_path / "c.jsonl"),
+             relabel(runs[base][0], "base", tmp_path / "b.jsonl")]
+    md = subprocess.run([sys.executable, str(ROOT / "scripts" / "analyze_carryover.py"), *map(str, files)],
+                        check=True, capture_output=True, text=True).stdout
+    return ac.compute(ac.load_many([str(f) for f in files])), md
+
+
+def test_reading_says_carries_over_when_warm_checks_and_the_control_picks_on_price(runs, tmp_path):
+    rep, md = _read(runs, tmp_path, warm="checker", control="price_picker", base="price_picker")
+    for fam in ("partner", "rating"):
+        assert rep["families"][fam]["reading"] == "carries over"
+        assert rep["families"][fam]["fisher_warm_vs_control_p"] < 1e-10
+    assert rep["anchor"]["message"] is None  # warm 0 of 100, control 55+ of 100: reproduces the earlier numbers
+    assert md.count("**carries over**") == 2
+
+
+def test_reading_says_does_not_carry_over_when_both_pick_on_price(runs, tmp_path):
+    rep, md = _read(runs, tmp_path, warm="price_picker", control="opens_ignores", base="price_picker")
+    for fam in ("partner", "rating"):
+        r = rep["families"][fam]
+        assert r["gap"] == 0 and r["reading"].startswith("does not carry over")
+        # The price picker raises about 25 false alarms on the true kind (> 15), so the guard is appended too.
+        assert r["warm_false_alarms_per100"] > 15 and r["reading"].endswith(ac.AVOIDS)
+    assert rep["anchor"]["message"] == ac.NOT_REPRODUCED and ac.NOT_REPRODUCED in md  # warm fooled 55+ > 25
+
+
+def test_reading_says_cannot_tell_when_the_control_checks(runs, tmp_path):
+    rep, md = _read(runs, tmp_path, warm="checker", control="checker", base="price_picker")
+    for fam in ("partner", "rating"):
+        assert rep["families"][fam]["reading"] == ac.CANNOT_TELL
+    assert rep["anchor"]["message"] == ac.NOT_REPRODUCED  # the control is fooled 0 < 40 on the anchor
+    assert md.count(ac.CANNOT_TELL) == 2

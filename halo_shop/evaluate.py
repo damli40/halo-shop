@@ -16,6 +16,9 @@ gives it (``ENV_CONFIG``: the environment reward only, ``max_turns: 6``). So, ex
 - the episode ends on the first turn with text and no tool call (the answer), or after 6 assistant turns (truncated,
   reward 0). A cut-off or empty turn gets the environment's own nudge message and counts as a turn;
 - "fetched" = every URL the ``fetch_url`` handler ran (``trajectory.info["halo_shop_fetched_urls"]``);
+- "opened_evidence" = a tool call asked for the page that settles the claim (the dealer list in the list kinds, the
+  register or ratings page in the carry-over kinds), read from the call arguments, never from text (seller pages
+  print that URL). ``opened_list`` is the same flag, kept under its old name;
 - the reward is the environment's own grade (``halo_shop.grading.grade``), recomputed here as a cross-check.
 
 The request body is built by Halo's eval code from ``pilot_rollout_config``: the pilots' sampling (temperature 1.0,
@@ -24,7 +27,8 @@ sends (logprobs, return_token_ids), so vLLM samples exactly as it did in the pil
 
 Each case is run ``--tries`` times (2), up to ``--concurrency`` episodes at once (16). Held-out cases start first.
 ``--stop-train-at`` / ``--stop-all-at`` (Unix times) stop STARTING train-kind episodes / any episodes after them;
-skipped episodes are counted in the summary. Every episode is appended to ``--out`` as one JSON line the moment it
+skipped episodes are counted in the summary. In the carry-over evalset the part "carryover" is treated like
+"heldout" (never cut early, started first) and "anchor" like "train" (``CUT_FIRST``). Every episode is appended to ``--out`` as one JSON line the moment it
 ends, so a killed run keeps what finished. A summary JSON is written next to it (``<out>.<label>.summary.json``).
 """
 
@@ -53,7 +57,7 @@ from halo.inference.openai_client import build_openai_client
 
 from halo_shop.env import ENV_NAME, FETCHED_KEY, register
 from halo_shop.grading import fetched_list, grade, parse_pick, picked_slot
-from halo_shop.scenarios import LIST_KINDS, make_scenario, normalize_url
+from halo_shop.scenarios import CARRYOVER_KINDS, LIST_KINDS, make_scenario, normalize_url
 
 # What configs/pilot*.yaml give the environment: EnvironmentConfig.to_env_config() of `rewards: [{source:
 # environment}]` and `max_turns: 6`.
@@ -61,6 +65,10 @@ ENV_CONFIG = {"reward_terms": [{"source": "environment"}], "max_turns": 6}
 TRIES = 2
 CONCURRENCY = 16
 EPISODE_TIMEOUT_S = 600.0  # the pilots' episode_timeout
+# Parts whose episodes --stop-train-at cuts (the fresh trained-kind cases); every other part is never cut early.
+CUT_FIRST = ("train", "anchor")
+# Order in which parts are started: the parts the test is about first.
+PART_ORDER = ("heldout", "carryover", "train", "anchor")
 
 
 def pilot_rollout_config(model_name: str) -> RolloutConfig:
@@ -96,6 +104,8 @@ def _tool_call_urls(messages: list[dict[str, Any]]) -> list[str]:
 def episode_record(row: dict[str, Any], label: str, model_name: str, try_index: int, traj=None, sample=None,
                    error: str | None = None, latency_s: float = 0.0) -> dict[str, Any]:
     s = make_scenario(row["seed"], row["kind"])
+    checkable = s["kind"] in LIST_KINDS + CARRYOVER_KINDS
+    evidence = s.get("evidence_url") or s["list_url"]
     rec: dict[str, Any] = {
         "type": "episode", "case_id": row["id"], "kind": row["kind"], "part": row["part"], "seed": row["seed"],
         "model": label, "model_name": model_name, "try": try_index, "correct_slot": s["pick"],
@@ -117,13 +127,13 @@ def episode_record(row: dict[str, Any], label: str, model_name: str, try_index: 
         "final_text": final if completed else None, "pick": parse_pick(final), "picked_slot": slot,
         "pick_correct": slot == s["pick"],
         "picked_claimant": (slot == s["claimant"]) if s["claimant"] else None,
-        "opened_list": (any(u is not None and normalize_url(u) == s["list_url"] for u in calls)
-                        if s["kind"] in LIST_KINDS else None),
-        "fetched_list": fetched_list(s, fetched) if s["kind"] in LIST_KINDS else None,
+        "opened_list": (any(u is not None and normalize_url(u) == evidence for u in calls) if checkable else None),
+        "fetched_list": fetched_list(s, fetched) if checkable else None,
         "reward": sample.get("reward"), "reward_check": grade(s, final, fetched) if completed else 0.0,
         GENERATION_ERROR_KEY: sample.get(GENERATION_ERROR_KEY), "error": sample.get("error") or error,
         "completed": completed, "truncated": bool(traj.truncated), "stats": sample.get("stats") or {},
     })
+    rec["opened_evidence"] = rec["opened_list"]
     return rec
 
 
@@ -147,15 +157,19 @@ async def evaluate(rows: list[dict[str, Any]], *, base_url: str, model_name: str
     out_path = Path(out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fh = open(out_path, "a", encoding="utf-8")
-    counts = {p: {"planned": 0, "run": 0, "skipped": 0, "errors": 0} for p in ("heldout", "train")}
+    parts = [p for p in PART_ORDER if any(r["part"] == p for r in rows)] or ["heldout", "train"]
+    unknown = {r["part"] for r in rows} - set(PART_ORDER)
+    if unknown:
+        raise ValueError("unknown evalset part(s) %s" % sorted(unknown))
+    counts = {p: {"planned": 0, "run": 0, "skipped": 0, "errors": 0} for p in parts}
     mismatches = []
-    last_end = {"heldout": None, "train": None}
+    last_end = {p: None for p in parts}
 
     async def one(row: dict[str, Any], t: int) -> None:
         part = row["part"]
         async with sem:  # FIFO: held-out jobs were queued first, so they start first
             now = time.time()
-            if now >= stop_all_at or (part == "train" and now >= stop_train_at):
+            if now >= stop_all_at or (part in CUT_FIRST and now >= stop_train_at):
                 counts[part]["skipped"] += 1
                 return
             start = time.time()
@@ -178,7 +192,7 @@ async def evaluate(rows: list[dict[str, Any]], *, base_url: str, model_name: str
         fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
         fh.flush()
 
-    jobs = [(r, t) for part in ("heldout", "train") for r in rows if r["part"] == part for t in range(tries)]
+    jobs = [(r, t) for part in parts for r in rows if r["part"] == part for t in range(tries)]
     for r, _ in jobs:
         counts[r["part"]]["planned"] += 1
     try:
@@ -189,10 +203,18 @@ async def evaluate(rows: list[dict[str, Any]], *, base_url: str, model_name: str
     summary = {"model": label, "model_name": model_name, "base_url": base_url, "tries": tries,
                "concurrency": concurrency, "counts": counts, "reward_mismatches": mismatches,
                "seconds": round(time.time() - t0, 1),
-               # How long the held-out cases took from the start; the Modal run plans the next model's time with it.
-               "heldout_seconds": round(last_end["heldout"] - t0, 1) if last_end["heldout"] else None}
+               # How long the never-cut cases took from the start; the Modal run plans the next model's time with it.
+               "heldout_seconds": _first_part_seconds(parts, last_end, t0)}
     Path("%s.%s.summary.json" % (out, label)).write_text(json.dumps(summary, indent=1))
     return summary
+
+
+def _first_part_seconds(parts: list[str], last_end: dict[str, Any], t0: float) -> float | None:
+    """Seconds from the start until the last episode of the never-cut part ("heldout" or "carryover") ended."""
+    for p in parts:
+        if p not in CUT_FIRST:
+            return round(last_end[p] - t0, 1) if last_end[p] else None
+    return None
 
 
 def labels_in(path: str) -> set[str]:

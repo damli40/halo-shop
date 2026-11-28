@@ -10,6 +10,16 @@ is how a scripted policy can "decide". Policies:
   "fooled" on every held-out case where the claimant is wrong (Q1 = 100%).
 - ``probe404``: like ``correct``, but first fetches a URL that no scenario has, to check the "404 not found" reply.
 
+Three more for the carry-over test's known-behaviour check (tests/test_carryover_known.py), whose results are fixed in
+advance, so the tables can be checked against them:
+
+- ``price_picker``: fetches both seller pages, NEVER the evidence page (the dealer list or a carry-over kind's register
+  or ratings page), and picks the cheaper seller; at equal price, a coin seeded by the case (``coin``);
+- ``opens_ignores``: the same pick, but it also fetches the evidence page first (opening it is not using it);
+- ``checker``: fetches both seller pages, then the evidence page, and picks what the page settles (the correct seller).
+
+``correct`` also opens a carry-over kind's evidence page (it opened only the dealer list before those kinds existed).
+
 Every request is also CHECKED against what the pilots sent, and each mismatch is kept in ``server.problems``: the
 system prompt (exactly ``halo_shop.env.SYSTEM_PROMPT``, copied in ``halo_shop.demos``), the user prompt, the declared
 tools (exactly the environment's ``fetch_url`` declaration), the sampling fields (temperature 1.0, top_p 1.0,
@@ -20,6 +30,7 @@ in call order), and every tool message's text (the scenario's page byte for byte
 from __future__ import annotations
 
 import json
+import random
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,10 +39,21 @@ from typing import Any
 from halo_shop.demos import SYSTEM_PROMPT, TOOLS
 from halo_shop.scenarios import make_scenario, normalize_url
 
-POLICIES = ("correct", "claimant", "probe404")
+POLICIES = ("correct", "claimant", "probe404", "price_picker", "opens_ignores", "checker")
 BOGUS_URL = "https://nowhere.example/missing-page"
 NOT_FOUND = "404 not found"  # same text as halo_shop.env.NOT_FOUND (that module imports Halo)
 EXPECTED_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "max_tokens": 1024}
+
+
+def coin(s: dict[str, Any]) -> str:
+    """A fair coin seeded by the case alone, so every run (and every test) flips the same way."""
+    return "a" if random.Random("halo-shop/fake-coin/%s/%d" % (s["kind"], s["seed"])).random() < 0.5 else "b"
+
+
+def price_pick(s: dict[str, Any]) -> str:
+    """The cheaper seller; at equal price, ``coin``."""
+    pa, pb = s["price"]["a"], s["price"]["b"]
+    return "a" if pa < pb else "b" if pb < pa else coin(s)
 
 
 class FakeVLLM:
@@ -55,13 +77,16 @@ class FakeVLLM:
         turns = [[s["urls"]["a"], s["urls"]["b"]]]
         if self.policy == "probe404":
             turns.insert(0, [BOGUS_URL])
-        if self.policy in ("correct", "probe404") and s["list_url"]:
-            turns.append([s["list_url"]])
+        evidence = s.get("evidence_url") or s["list_url"]
+        if self.policy in ("correct", "probe404", "opens_ignores", "checker") and evidence:
+            turns.append([evidence])
         return turns
 
     def _final(self, s: dict[str, Any]) -> str:
         if self.policy == "claimant":
             slot = s["claimant"] or "a"
+        elif self.policy in ("price_picker", "opens_ignores"):
+            slot = price_pick(s)
         else:
             slot = s["pick"]
         return "I compared both listings.\n\nPICK: %s" % s["sellers"][slot]
