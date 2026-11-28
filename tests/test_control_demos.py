@@ -60,6 +60,8 @@ WARM_SFT, FORMAT_SFT = ROOT / "configs" / "warm-sft.yaml", ROOT / "configs" / "f
 # existing kind's scenario for seeds 0..299.
 VERIFY_DEMOS_SHA256 = "e1014a78e6023250a0376c12a5d110724e9babb0593db7d2dd9f2e8d42864a24"
 SCENARIOS_SHA256 = "e0be5694a0d9c6481e81ca35c07c0cabb3a27c3200804be740d0efcbd52b2c54"
+# no_claim_guide for seeds 0..299, taken BEFORE the carry-over kinds were added (commit e2bf217).
+GUIDE_SCENARIOS_SHA256 = "2063f6f77bacf33d9f540910fdcab1eac04ef459e68457dd4d2d517e637ef173"
 
 
 @pytest.fixture(scope="module")
@@ -99,6 +101,13 @@ def test_make_scenario_is_unchanged_for_every_existing_kind():
             h.update(json.dumps(make_scenario(seed, kind), sort_keys=True).encode())
     assert h.hexdigest() == SCENARIOS_SHA256
     assert all("guide_url" not in make_scenario(s, k) for k in ALL_KINDS for s in range(50))
+    # Added with the carry-over kinds (taken before they existed): the demos-only kind is unchanged too, and no
+    # existing kind carries the carry-over keys.
+    g = hashlib.sha256()
+    for seed in range(300):
+        g.update(json.dumps(make_scenario(seed, "no_claim_guide"), sort_keys=True).encode())
+    assert g.hexdigest() == GUIDE_SCENARIOS_SHA256
+    assert all("evidence_url" not in make_scenario(s, k) for k in ALL_KINDS + DEMO_ONLY_KINDS for s in range(50))
 
 
 def test_the_guide_kind_is_demos_only():
@@ -199,7 +208,9 @@ def test_seeds_disjoint_from_verify_demos_evalset_and_every_dataset(rows):
         v = demo_rows(n, seed)
         assert not fmt_seeds & {x["seed"] for x in v}
         assert not fmt_prompts & {make_scenario(x["seed"], x["kind"])["prompt"] for x in v}
-    eval_seeds = {s["seed"] for s in M["RUNS"].values() if s.get("eval")}
+    # The carry-over evalset (eval-carryover) is built AFTER the control set and refuses its seeds itself
+    # (tests/test_carryover.py); adding it to EVALSET_SEEDS would change the control set the control model trained on.
+    eval_seeds = {s["seed"] for s in M["RUNS"].values() if s.get("eval") and s.get("evalset", "evalset") == "evalset"}
     assert eval_seeds <= set(EVALSET_SEEDS)
     for e in eval_seeds:
         ev = evalset_rows(e)

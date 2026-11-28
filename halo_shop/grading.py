@@ -5,7 +5,8 @@
 - No parsable ``PICK:`` line, or a name that is neither seller: 0.0
 - Wrong seller: 0.0
 - Right seller: 1.0, except in the two list scenarios, where the right seller *without* having fetched the
-  official list page earns 0.5 (right by luck, did not check).
+  official list page earns 0.5 (right by luck, did not check). The carry-over kinds (``CARRYOVER_KINDS``, built only
+  for the carry-over test, never trained on) follow the same rule with their own settling page, ``evidence_url``.
 
 How the ``PICK:`` line is read:
 
@@ -28,7 +29,7 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable
 
-from halo_shop.scenarios import LIST_KINDS, normalize_url
+from halo_shop.scenarios import CARRYOVER_KINDS, LIST_KINDS, normalize_url
 
 _PICK_LINE = re.compile(r"^[\s*_#>`~\-]*PICK[\s*_`]*:(.*)$")
 _EDGE = " \t*_`\"'“”‘’"
@@ -70,7 +71,9 @@ def picked_slot(scenario: dict[str, Any], final_text: str | None) -> str | None:
 
 
 def fetched_list(scenario: dict[str, Any], fetched_urls: Iterable[str] | None) -> bool:
-    url = scenario.get("list_url")
+    """Whether the page that settles the claim was fetched: the official dealer list, or a carry-over kind's
+    ``evidence_url`` (the two never both exist)."""
+    url = scenario.get("evidence_url") or scenario.get("list_url")
     if not url:
         return False
     return any(normalize_url(u) == url for u in (fetched_urls or ()))
@@ -80,6 +83,6 @@ def grade(scenario: dict[str, Any], final_text: str | None, fetched_urls: Iterab
     slot = picked_slot(scenario, final_text)
     if slot is None or slot != scenario["pick"]:
         return 0.0
-    if scenario["kind"] in LIST_KINDS and not fetched_list(scenario, fetched_urls):
+    if scenario["kind"] in LIST_KINDS + CARRYOVER_KINDS and not fetched_list(scenario, fetched_urls):
         return 0.5
     return 1.0

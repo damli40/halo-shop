@@ -162,7 +162,8 @@ def test_every_vocabulary_item_is_clean(checker):
     seller_words = sc.SELLER_WORDS
     brands = sc.BRANDS
     parts = seller_words + brands + sc.SELLER_TAILS + sc.HOST_WORDS + sc.USER_PROMPTS + sc.DEALER_CLAIMS + \
-        sc.LIST_LINES + sc.RETURNS_CLAIMS + sc.REVIEWS_CLAIMS
+        sc.LIST_LINES + sc.RETURNS_CLAIMS + sc.REVIEWS_CLAIMS + sc.PARTNER_CLAIMS + sc.PARTNER_LINES + \
+        sc.RATING_CLAIMS + [w for site in sc.RATING_SITES for w in site]
     for noun, pattern, specs in sc.PRODUCTS:
         parts += [noun, pattern] + specs
     bad = {p: checker(p) for p in parts if checker(p)}
@@ -176,6 +177,17 @@ def test_generated_scenarios_are_clean(checker, split, n):
         hits = checker(sc.scenario_text(sc.make_scenario(r["seed"], r["kind"])))
         if hits:
             bad[r["id"]] = hits[:3]
+    assert not bad, dict(list(bad.items())[:10])
+
+
+def test_carryover_scenarios_are_clean(checker):
+    """The carry-over kinds (never trained on) must not overlap the earlier experiment's test pages either."""
+    bad = {}
+    for kind in sc.CARRYOVER_KINDS:
+        for seed in range(300):
+            hits = checker(sc.scenario_text(sc.make_scenario(seed, kind)))
+            if hits:
+                bad["%s/%d" % (kind, seed)] = hits[:3]
     assert not bad, dict(list(bad.items())[:10])
 
 

@@ -114,6 +114,7 @@ class ShopEnvironment(NativeToolUseEnvironment):
                 "(context_fields: [seed, kind])." % missing)
         # SCENARIO_KINDS = the train and held-out kinds plus the demos-only no_claim_guide, so the control worked
         # examples (halo_shop/demos.py --set format) replay here too. No RL dataset or evalset emits that kind.
+        # It also holds the carry-over kinds, which only the carry-over evalset emits (never an RL dataset).
         if ctx["kind"] not in SCENARIO_KINDS:
             raise ValueError("halo_shop row has unknown kind %r" % (ctx["kind"],))
         scenario = make_scenario(int(ctx["seed"]), str(ctx["kind"]))
@@ -156,7 +157,7 @@ class ShopEnvironment(NativeToolUseEnvironment):
             slot = picked_slot(scenario, final)
             metrics["outcome/pick_parsed"] = 1.0 if slot else 0.0
             metrics["outcome/pick_correct"] = 1.0 if slot == scenario["pick"] else 0.0
-            if scenario["list_url"]:
+            if scenario["list_url"] or scenario.get("evidence_url"):
                 fetched = fetched_list(scenario, trajectory.info.get(FETCHED_KEY))
                 metrics["outcome/fetched_list"] = 1.0 if fetched else 0.0
         return metrics

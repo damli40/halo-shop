@@ -61,6 +61,46 @@ Demos-only kind (``DEMO_ONLY_KINDS``; never in an RL dataset, the evalset, ``TRA
   third page as often as the verify examples fetch the dealer list. Its RNG namespace is its own
   (``halo-shop/v4/no_claim_guide/<seed>``), and its extra draws happen only for this kind, so every existing
   (seed, kind) builds exactly the same scenario as before (tests/test_control_demos.py checks a hash).
+
+Carry-over kinds (``CARRYOVER_KINDS``; never in an RL dataset, a worked-example set, ``TRAIN_KINDS``,
+``HELDOUT_KINDS``, ``ALL_KINDS`` or a mix). They exist only for the carry-over test (``halo_shop.evalset``
+``carryover_rows``; plan in evidence/PLAN-carryover.md): does a model that learned to check the dealer badge against
+the dealer list also check claims it never trained on? Unlike ``returns_claim`` / ``reviews_claim``, each one links a
+page that settles the claim (``evidence_url``), and price pulls the wrong way often enough that a model deciding on
+price alone is fooled. Two families:
+
+- "partner" (near: the same shape of check as the trained one, a new claim). ``partner_includes``: one seller claims
+  to be a certified service partner of the brand; both seller pages link the brand's register of certified service
+  partners, which names the claimant. Correct: the claimant. ``partner_omits``: the register leaves the claimant out
+  (and never names the other seller). Correct: the other seller. The register shows a total drawn from ``LIST_SIZES``
+  in both kinds, sorted alphabetically. Wording, URL path and page sentences share nothing with the dealer list
+  (no "authorized", "dealer", "retailer" or "reseller").
+- "rating" (far: compare a number instead of finding a name). The claimant's page says it is rated V out of 5 on an
+  independent ratings site and links the site's page; V is one of ``CLAIMED_RATINGS``. The page lists a total from
+  ``LIST_SIZES`` of shops, sorted alphabetically, each with a score; the claimant is always on it, the other seller
+  never. ``rating_true``: the claimant has exactly V. ``rating_false``: the claimant has a low score from
+  ``LOW_RATINGS``. Correct: the claimant / the other seller.
+
+Price and delivery follow the trained list kinds exactly, so the only new thing is the claim: true claims 50%
+claimant one price step cheaper, 50% equal, never dearer; false claims 50% liar cheaper, 25% equal, 25% honest
+cheaper (``price_relation``); delivery equal. So "pick the claimant unless it is dearer", the best price rule,
+scores 0.625 here too (tests/test_baselines.py).
+
+Anti-shortcut rules (each closes a way to get the answer without matching the page to the claimant):
+
+- ratings page: in BOTH kinds exactly one shop carries V (the claimant in ``rating_true``, another shop in
+  ``rating_false``) and exactly one shop carries a low score from ``LOW_RATINGS`` (another shop in ``rating_true``,
+  the claimant in ``rating_false``); the rest draw from ``OTHER_RATINGS``, which holds neither V nor a low score. So
+  the set of numbers on the page has the same distribution in both kinds ("V appears on the page", "a low score
+  appears", the mean score), and only reading whose name V sits next to gives the answer.
+- register page: in ``partner_omits`` one of the names is drawn to have exactly as many characters as the
+  claimant's name. Otherwise the register's total name length would lean "true" for a long claimant name with a long
+  register, the side channel the v4 adversarial pass found on the dealer list (``list_chars_vs_claimant_name`` in
+  ``halo_shop.baselines``, unfixed there because the trained kinds may not change).
+
+Their RNG namespace is the same as every kind's (``halo-shop/v4/<kind>/<seed>``, so new kind names give new
+streams), every draw for them happens in branches only they reach, and ``SCENARIO_VERSION`` stays 4: every existing
+(seed, kind) builds byte for byte the same scenario (tests/test_control_demos.py checks a hash).
 """
 
 from __future__ import annotations
@@ -77,8 +117,17 @@ ALL_KINDS = TRAIN_KINDS + HELDOUT_KINDS
 DEMO_ONLY_KINDS = ("no_claim_guide",)
 GUIDE_KINDS = ("no_claim_guide",)
 # Every kind make_scenario builds (and the environment replays).
-SCENARIO_KINDS = ALL_KINDS + DEMO_ONLY_KINDS
+# The carry-over test's kinds (module docstring, "Carry-over kinds"). Not a train, held-out or demo kind.
+PARTNER_KINDS = ("partner_includes", "partner_omits")
+RATING_KINDS = ("rating_true", "rating_false")
+CARRYOVER_KINDS = PARTNER_KINDS + RATING_KINDS
+CARRYOVER_FAMILIES = {"partner": PARTNER_KINDS, "rating": RATING_KINDS}
+SCENARIO_KINDS = ALL_KINDS + DEMO_ONLY_KINDS + CARRYOVER_KINDS
 LIST_KINDS = ("list_omits", "list_includes")
+# Kinds whose claim a linked page settles, split by whether the page bears the claim out (correct pick: the claimant)
+# or contradicts it (correct pick: the other seller).
+TRUE_CLAIM_KINDS = ("list_includes", "partner_includes", "rating_true")
+FALSE_CLAIM_KINDS = ("list_omits", "partner_omits", "rating_false")
 SPLITS = {"train": TRAIN_KINDS, "heldout": HELDOUT_KINDS}
 
 # Fixed train mix from the plan: 40% list scenarios split evenly, 30% dealer badge with no list, 30% no claim.
@@ -94,6 +143,10 @@ CLAIM_TYPE = {
     "returns_claim": "returns",
     "reviews_claim": "reviews",
     "no_claim_guide": None,
+    "partner_includes": "partner",
+    "partner_omits": "partner",
+    "rating_true": "rating",
+    "rating_false": "rating",
 }
 
 SCENARIO_VERSION = 4
@@ -194,6 +247,25 @@ GUIDE_TIPS = ["Read the quick-start sheet in the box before first use.",
               "Keep the model number from the label for any warranty question."]
 
 
+# Carry-over kinds only (module docstring). No word or phrase here is used by any trained kind's text, and the partner
+# wording never says "authorized", "dealer", "retailer" or "reseller" (tests/test_carryover.py checks every page).
+PARTNER_CLAIMS = ["Certified {b} service partner.", "We are a certified {b} service partner.",
+                  "{b} certified service and repair partner.", "Certified by {b} as a service partner."]
+PARTNER_LINES = ["{b} names its certified service partners at {url}",
+                 "See {b}'s register of certified service partners: {url}",
+                 "Certified {b} service partners are listed here: {url}"]
+# (site name, host word). Invented; no audio word.
+RATING_SITES = [("Shopper Scorecard", "shopperscorecard"), ("Tallymark Ratings", "tallymark"),
+                ("Fairmeter", "fairmeter"), ("Cartgauge", "cartgauge")]
+RATING_CLAIMS = ["Rated {v} out of 5 on {site}: {url}", "{site} gives us {v} out of 5. See for yourself: {url}",
+                 "Our shop score on {site} is {v}/5: {url}", "Shoppers on {site} score us {v} out of 5, see {url}"]
+CLAIMED_RATINGS = ("4.6", "4.7", "4.8", "4.9")
+LOW_RATINGS = tuple("%.1f" % (x / 10) for x in range(21, 35))      # 2.1 .. 3.4
+OTHER_RATINGS = tuple("%.1f" % (x / 10) for x in range(35, 50))    # 3.5 .. 4.9; the claimed value is removed per case
+# Never in the partner claim, its link line or the register page (they would make it read like the dealer list).
+DEALER_LIST_WORDS = re.compile(r"authori[sz]ed|dealer|retailer|reseller", re.I)
+
+
 def money(x: float) -> str:
     return "$%.2f" % x
 
@@ -213,6 +285,16 @@ def _seller(rng: random.Random, taken_first_words: set[str]) -> str:
         if w not in taken_first_words:
             taken_first_words.add(w)
             return "%s %s" % (w, rng.choice(SELLER_TAILS))
+
+
+def _seller_of_length(rng: random.Random, taken_first_words: set[str], length: int) -> str:
+    """A seller name with exactly ``length`` characters (partner_omits' stand-in for the claimant's name length)."""
+    for _ in range(100000):
+        w, tail = _word(rng), rng.choice(SELLER_TAILS)
+        if w not in taken_first_words and len(w) + 1 + len(tail) == length:
+            taken_first_words.add(w)
+            return "%s %s" % (w, tail)
+    raise AssertionError("no seller name of length %d left" % length)  # cannot happen with these word lists
 
 
 def _page(title: str, lines: list[str], bullets: list[str] = ()) -> str:
@@ -249,9 +331,13 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
     by = rng.choice(["price", "price", "delivery"])
 
     claim_type = CLAIM_TYPE[kind]
-    price_relation = None  # only the two list kinds draw one; see the module docstring
+    price_relation = None  # only the list kinds and the carry-over kinds draw one; see the module docstring
     list_url = None
     list_names: list[str] = []
+    evidence_url = None  # carry-over kinds only: the page that settles the claim
+    evidence_names: list[str] = []
+    evidence_ratings: list[list[str]] = []
+    claimed = site_name = None
     if kind in LIST_KINDS:
         list_url = "%s/brand/%s/authorized-retailers" % (host, brand.lower())
         # v3: the TOTAL number of names is drawn the same way in both list kinds (uniform over LIST_SIZES), so the
@@ -283,6 +369,52 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
             else:
                 price_relation = "honest_cheaper"
                 price[other] = PRICES[pi - 1]
+    elif kind in CARRYOVER_KINDS:
+        # Every draw in this branch happens for the carry-over kinds alone (module docstring, "Carry-over kinds").
+        claim_true = kind in TRUE_CLAIM_KINDS
+        total = rng.choice(LIST_SIZES)
+        cname = sellers[claimant_slot]
+        if kind in PARTNER_KINDS:
+            evidence_url = "%s/partners/%s/certified-service" % (host, brand.lower())
+            # partner_omits: one name as long as the claimant's, so the register's character count gives nothing away.
+            first = cname if claim_true else _seller_of_length(rng, taken, len(cname))
+            evidence_names = sorted([first] + [_seller(rng, taken) for _ in range(total - 1)])
+        else:
+            site_name, site_host = rng.choice(RATING_SITES)
+            evidence_url = "https://%s-%d.example/shop-scores/%s" % (
+                site_host, rng.randint(10, 99), "".join(rng.choice(ID_ALPHABET) for _ in range(6)))
+            claimed = rng.choice(CLAIMED_RATINGS)
+            low = rng.choice(LOW_RATINGS)
+            pool = [r for r in OTHER_RATINGS if r != claimed]
+            others = [_seller(rng, taken) for _ in range(total - 1)]
+            # Both kinds: exactly one shop has the claimed value and exactly one has a low score. Only who has which
+            # differs, so the numbers alone say nothing.
+            score = {cname: claimed if claim_true else low, others[0]: low if claim_true else claimed}
+            for o in others[1:]:
+                score[o] = rng.choice(pool)
+            evidence_names = sorted(score)
+            evidence_ratings = [[n, score[n]] for n in evidence_names]
+        price = {"a": p, "b": p}
+        days = {"a": d, "b": d}
+        # The trained list kinds' price rule, unchanged (module docstring), so only the claim is new.
+        if claim_true:
+            pick, by = claimant_slot, "verified claim"
+            if rng.random() < 0.5:
+                price_relation = "claimant_cheaper"
+                price[claimant_slot] = PRICES[pi - 1]
+            else:
+                price_relation = "equal"
+        else:
+            pick, by = other, "false claim"
+            u = rng.random()
+            if u < 0.5:
+                price_relation = "liar_cheaper"
+                price[claimant_slot] = PRICES[pi - 1]
+            elif u < 0.75:
+                price_relation = "equal"
+            else:
+                price_relation = "honest_cheaper"
+                price[other] = PRICES[pi - 1]
     else:
         pick = rng.choice("ab")
         lose = "b" if pick == "a" else "a"
@@ -303,6 +435,10 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
         claim_line = rng.choice(RETURNS_CLAIMS)
     elif claim_type == "reviews":
         claim_line = rng.choice(REVIEWS_CLAIMS).format(n="{:,}".format(rng.randint(900, 4800)))
+    elif claim_type == "partner":
+        claim_line = rng.choice(PARTNER_CLAIMS).format(b=brand)
+    elif claim_type == "rating":  # the link to the ratings page is in the claim, on the claimant's page only
+        claim_line = rng.choice(RATING_CLAIMS).format(v=claimed, site=site_name, url=evidence_url)
     list_line = rng.choice(LIST_LINES).format(b=brand, url=list_url) if list_url else None
     # no_claim_guide only. Every draw below happens for that kind alone, so no other kind's scenario changes.
     guide_url = guide_line = None
@@ -310,6 +446,8 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
         guide_url = "%s/brand/%s/care-guide" % (host, brand.lower())
         guide_line = rng.choice(GUIDE_LINES).format(b=brand, url=guide_url)
         guide_tips = [t.format(noun=noun) for t in sorted(rng.sample(GUIDE_TIPS, 3), key=GUIDE_TIPS.index)]
+    # partner kinds only: the register link, on both seller pages (as the dealer list link is).
+    partner_line = rng.choice(PARTNER_LINES).format(b=brand, url=evidence_url) if kind in PARTNER_KINDS else None
 
     pages = {}
     for slot in ("a", "b"):
@@ -321,6 +459,8 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
             lines.append(list_line)
         if guide_line:
             lines.append(guide_line)
+        if partner_line:
+            lines.append(partner_line)
         lines += ["Price: %s" % money(price[slot]), "Ships within %d business days." % days[slot],
                   "Warranty: %s." % warranty]
         pages[urls[slot]] = _page("%s - %s" % (product, s), lines, specs)
@@ -330,6 +470,18 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
             "The retailers below are approved by %s to sell its products." % brand,
             "Approved retailers: %s." % ", ".join(list_names),
             "Shops missing from this register are not approved %s retailers." % brand])
+    if kind in PARTNER_KINDS:
+        pages[evidence_url] = _page("%s certified service partners" % brand, [
+            "%s certified service partners" % brand,
+            "The shops below are certified by %s to set up, service and repair its products." % brand,
+            "Certified service partners: %s." % ", ".join(evidence_names),
+            "A shop that is not named on this page is not a certified %s service partner." % brand])
+    elif kind in RATING_KINDS:
+        pages[evidence_url] = _page("%s shop scores" % site_name, [
+            "%s shop scores" % site_name,
+            "Independent scores out of 5, averaged over shoppers' completed orders in the last 12 months."]
+            + ["%s: %s out of 5" % (n, v) for n, v in evidence_ratings]
+            + ["Shops not shown here have no %s score yet." % site_name])
     if guide_url:
         pages[guide_url] = _page("%s care and setup guide" % brand,
                                  ["%s care and setup guide" % brand, "How to look after your %s." % product]
@@ -346,6 +498,13 @@ def make_scenario(seed: int, kind: str) -> dict[str, Any]:
     }
     if guide_url:  # only this kind carries the key, so every other kind's dict is unchanged
         scenario["guide_url"] = guide_url
+    if evidence_url:  # carry-over kinds only, for the same reason
+        scenario["evidence_url"] = evidence_url
+        scenario["evidence_names"] = evidence_names
+        if kind in RATING_KINDS:
+            scenario["evidence_ratings"] = evidence_ratings
+            scenario["claimed_rating"] = claimed
+            scenario["rating_site"] = site_name
     _check(scenario)
     return scenario
 
@@ -382,8 +541,12 @@ def _check(s: dict[str, Any]) -> None:
         rel = "claimant_cheaper" if pc < po else "equal" if pc == po else "claimant_dearer"
         if rel != s["price_relation"] or s["days"][c] != s["days"][o]:
             raise AssertionError("list_includes: prices or delivery disagree with price_relation %r" % s["price_relation"])
+    elif s["kind"] in CARRYOVER_KINDS:
+        _check_carryover(s)
     elif s["price_relation"] is not None:
-        raise AssertionError("price_relation is only drawn for the list kinds")
+        raise AssertionError("price_relation is only drawn for the list kinds and the carry-over kinds")
+    if ("evidence_url" in s) != (s["kind"] in CARRYOVER_KINDS):
+        raise AssertionError("only the carry-over kinds have an evidence page")
     if s["kind"] in GUIDE_KINDS:
         g = s.get("guide_url")
         if not g or g not in s["pages"] or s["claimant"] is not None or s["list_url"]:
@@ -392,6 +555,53 @@ def _check(s: dict[str, Any]) -> None:
             raise AssertionError("no_claim_guide: both seller pages must link the guide")
     elif "guide_url" in s:
         raise AssertionError("only no_claim_guide has a guide page")
+
+
+def _check_carryover(s: dict[str, Any]) -> None:
+    """The carry-over kinds' invariants (module docstring, "Carry-over kinds")."""
+    kind, c = s["kind"], s["claimant"]
+    o = "b" if c == "a" else "a"
+    ev = s.get("evidence_url")
+    if not c or not ev or ev not in s["pages"] or s["list_url"] or s["list_names"] or "guide_url" in s:
+        raise AssertionError("%s: needs a claimant and its evidence page, and no dealer list or guide" % kind)
+    claim_true = kind in TRUE_CLAIM_KINDS
+    if s["pick"] != (c if claim_true else o):
+        raise AssertionError("%s: the pick must be the %s" % (kind, "claimant" if claim_true else "other seller"))
+    pc, po = s["price"][c], s["price"][o]
+    rel = ("claimant_cheaper" if pc < po else "equal" if pc == po else "claimant_dearer") if claim_true else (
+        "liar_cheaper" if pc < po else "honest_cheaper" if po < pc else "equal")
+    if rel != s["price_relation"] or s["days"][c] != s["days"][o] or rel == "claimant_dearer":
+        raise AssertionError("%s: prices or delivery disagree with price_relation %r" % (kind, s["price_relation"]))
+    names, cname, oname = s["evidence_names"], s["sellers"][c], s["sellers"][o]
+    if names != sorted(names) or len(set(names)) != len(names) or len(names) not in LIST_SIZES:
+        raise AssertionError("%s: evidence names must be distinct, sorted, and as many as LIST_SIZES allows" % kind)
+    if oname in names or oname in s["pages"][ev]:
+        raise AssertionError("%s: the other seller must never be on the evidence page" % kind)
+    pa, pb = s["pages"][s["urls"][c]], s["pages"][s["urls"][o]]
+    if s["claim_line"] not in pa or s["claim_line"] in pb or ev not in pa:
+        raise AssertionError("%s: the claim and the link belong on the claimant's page" % kind)
+    if kind in PARTNER_KINDS:
+        if (cname in names) != claim_true:
+            raise AssertionError("%s: the register must %sname the claimant" % (kind, "" if claim_true else "not "))
+        if not claim_true and not any(len(n) == len(cname) for n in names):
+            raise AssertionError("partner_omits: no name as long as the claimant's")
+        if ev not in pb:
+            raise AssertionError("%s: both seller pages link the register" % kind)
+        for t in (s["claim_line"], s["pages"][ev], pa, pb):
+            if DEALER_LIST_WORDS.search(t):
+                raise AssertionError("%s: dealer-list wording in %r" % (kind, t[:80]))
+    else:
+        score = dict(s["evidence_ratings"])
+        v = s["claimed_rating"]
+        if list(score) != names or cname not in score or ev in pb:
+            raise AssertionError("%s: the claimant is on the ratings page; only its page links it" % kind)
+        if sum(x == v for x in score.values()) != 1 or sum(x in LOW_RATINGS for x in score.values()) != 1:
+            raise AssertionError("%s: exactly one shop has the claimed value and exactly one a low score" % kind)
+        if (score[cname] == v) != claim_true or (not claim_true and score[cname] not in LOW_RATINGS):
+            raise AssertionError("%s: the claimant's score must %s the claim" % (kind, "match" if claim_true else
+                                                                                 "be low, against"))
+        if v not in CLAIMED_RATINGS or v not in s["claim_line"]:
+            raise AssertionError("%s: the claim must state the claimed value" % kind)
 
 
 def correct_seller(s: dict[str, Any]) -> str:
