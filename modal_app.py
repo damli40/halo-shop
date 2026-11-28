@@ -8,13 +8,13 @@
     modal run modal_app.py --config eval-heldout --extra-models /outputs/<folder>   # ... plus more model folders
     modal run modal_app.py --config format-sft   # CONTROL ARM 1/2: SFT on 400 claim-free examples, ONE H100, hard 12 min
     modal run modal_app.py --config eval-format  # CONTROL ARM 2/2: held-out test of that model only, ONE H100, hard 15 min
-    modal run modal_app.py --config eval-carryover  # CARRY-OVER TEST: base, warm, control; ONE H100, hard 30 min
+    modal run modal_app.py --config eval-carryover  # CARRY-OVER TEST: warm, control, base; ONE H100, hard 30 min
 
 The carry-over test (evidence/PLAN-carryover.md): eval-heldout's function logic (`_eval_run`) on all three models
-(base, warm, control) and the carry-over evalset (`python -m halo_shop evalset-carryover --seed 12`; 600 cases, one
-try each), reported by scripts/analyze_carryover.py. It refuses to start, locally and again in the container before
-any model is downloaded or served, unless BOTH merged models (warm-sft's and format-sft's) are on the volume. Final
-line "HALO-SHOP EVAL-CARRYOVER:".
+(warm, control, base, in that order) and the carry-over evalset (`python -m halo_shop evalset-carryover --seed 12`;
+600 cases, one try each, case ids pinned), reported by scripts/analyze_carryover.py. It refuses to start, locally
+and again in the container before any model is downloaded or served, unless BOTH merged models (warm-sft's and
+format-sft's) are on the volume. Final line "HALO-SHOP EVAL-CARRYOVER:".
 
 The control arm (README "Control arm"): format-sft is warm-sft's function logic (`_sft_run`) on the control examples
 (`python -m halo_shop demos --set format`), saving to /outputs/halo-shop-format/merged with its own marker file;
@@ -100,6 +100,10 @@ EVAL_CARRYOVER_TIMEOUT_SECONDS = 30 * 60       # HARD limit of the eval-carryove
 # sha256 of eval-heldout's 400 case ids, one per line in file order (evidence/eval-heldout-20261128-014417/evalset.jsonl).
 # eval-format refuses to score if its evalset's ids differ (tests/test_control_modal.py recomputes it from that file).
 HELDOUT_EVALSET_IDS_SHA256 = "b3401ac95d1a056d4c1cdc9e62e7010ad8d6462d110216a0fb55965f704dcf1e"
+# sha256 of the carry-over evalset's 600 case ids (python -m halo_shop evalset-carryover --seed 12), one per line in
+# file order. eval-carryover refuses to score if the container builds different cases (tests/test_carryover_modal.py
+# recomputes it).
+CARRYOVER_EVALSET_IDS_SHA256 = "0cb119a4a67c2a3a52cbda3526f62e4d762101bac912bdce36189199e0d06ff2"
 TRAIN_DEADLINE_MARGIN_SECONDS = 4 * 60         # stop training this long before the hard limit, to log and save
 GPU_WAIT_MINUTES = 15                          # give up (cancel, nothing billed) if no GPUs start within this
 VLLM_START_TIMEOUT_SECONDS = 15 * 60
@@ -138,13 +142,15 @@ RUNS = {
     # The held-out test of the control model ONLY: the same evalset seed, tries and concurrency as eval-heldout.
     "eval-format": {"eval": True, "seed": 11, "tries": 2, "concurrency": 16, "only": "format",
                     "evalset_ids_sha256": HELDOUT_EVALSET_IDS_SHA256},
-    # CARRY-OVER TEST (evidence/PLAN-carryover.md). Evaluation only: base, warm and control on the same 600 cases in the
+    # CARRY-OVER TEST (evidence/PLAN-carryover.md). Evaluation only: warm, control and base on the same 600 cases in the
     # same order, one try each (the reading rule counts per 100 cases), the same sampling and system prompt as
     # eval-heldout. "carryover" cases are never cut for time; "anchor" cases (fresh list kinds) are cut first. Both
     # merged models must exist or nothing runs.
     "eval-carryover": {"eval": True, "seed": 12, "tries": 1, "concurrency": 16, "evalset": "evalset-carryover",
                        "report": "analyze_carryover.py", "primary_part": "carryover", "cut_part": "anchor",
-                       "require_all_models": True},
+                       "require_all_models": True, "evalset_ids_sha256": CARRYOVER_EVALSET_IDS_SHA256,
+                       # The reading uses warm and the control only; base runs last and no time is kept for it.
+                       "unreserved": ("base",)},
 }
 # Where warm-sft saves the merged model, and the file it writes there LAST (so its presence means the save finished).
 WARM_MERGED_DIR = "/outputs/halo-shop-warm/merged"
@@ -482,7 +488,8 @@ def format_model_problem(merged_dir: str = FORMAT_MERGED_DIR) -> str | None:
 
 
 # eval-carryover's models, in the order they are served (labels as analyze_carryover.py reads them).
-CARRYOVER_MODELS = [("base", MODEL), ("warm", WARM_MERGED_DIR), ("format", FORMAT_MERGED_DIR)]
+# Warm and the control first: the reading uses only them, so base (served last) cannot take their time.
+CARRYOVER_MODELS = [("warm", WARM_MERGED_DIR), ("format", FORMAT_MERGED_DIR), ("base", MODEL)]
 
 # Per SFT run: (merged folder, marker file, problem check). Each run writes only its own folder.
 SFT_TARGETS = {
@@ -866,6 +873,12 @@ def train_cut_time(stop_all_at: float, models_after: int, vllm_reserve_s: float,
     return stop_all_at - models_after * (vllm_reserve_s + heldout_reserve_s)
 
 
+def models_to_reserve(runnable: list, i: int, unreserved=()) -> int:
+    """How many models after the i-th still need time kept for them: every later one the result needs
+    (eval-carryover: not base, which runs last and which the reading does not use)."""
+    return sum(1 for label, _ in runnable[i + 1:] if label not in unreserved)
+
+
 def _pct(block: dict | None, metric: str) -> str:
     x = (block or {}).get(metric) or {}
     return "%.1f%% (%d/%d)" % (100 * x["rate"], x["k"], x["n"]) if x.get("n") else "-"
@@ -892,19 +905,27 @@ def eval_format(run: str, run_id: str, extra_models: list | None = None) -> dict
 @app.function(image=image, gpu=EVAL_GPU, timeout=EVAL_CARRYOVER_TIMEOUT_SECONDS, retries=0, cpu=CPU_CORES,
               memory=MEMORY_MIB, volumes={VOLUME_MOUNT: outputs, HF_CACHE_MOUNT: hf_cache}, secrets=_secrets)
 def eval_carryover(run: str, run_id: str, extra_models: list | None = None) -> dict:
-    """The carry-over test: eval-heldout's logic on the three models, in this order, on the carry-over evalset."""
+    """The carry-over test: eval-heldout's logic on the three models (warm, control, base), on the carry-over
+    evalset."""
     if run != "eval-carryover" or extra_models:
-        raise ValueError("eval_carryover scores exactly base, warm and control (run eval-carryover, no extra models)")
+        raise ValueError("eval_carryover scores exactly warm, control and base (run eval-carryover, no extra models)")
     return _eval_run(run, run_id, CARRYOVER_MODELS, EVAL_CARRYOVER_TIMEOUT_SECONDS)
 
 
 def carryover_summary(report: dict, models: list) -> list[str]:
     """The final line's per-family part for eval-carryover: fooled counts, the reading, and the anchor check."""
     parts = []
+    order = ("warm", "format", "base")
+
+    def txt(d):
+        return (d or {}).get("text") or "-"
+
     for fam, f in (report.get("families") or {}).items():
-        fp = f.get("fooled_per100") or {}
-        parts.append("%s: fooled warm %s, control %s, base %s per 100 -> %s" % (
-            fam, *("-" if fp.get(m) is None else "%.0f" % fp[m] for m in ("warm", "format", "base")), f.get("reading")))
+        fo, npk = f.get("fooled") or {}, f.get("no_pick_false_kind") or {}
+        parts.append("%s: fooled warm %s, control %s, base %s; no valid pick warm %s, control %s, base %s; gap %s; "
+                     "right-seller gap %s -> %s" % (
+                         fam, *(txt(fo.get(m)) for m in order), *(txt(npk.get(m)) for m in order),
+                         f.get("gap_text", "-"), f.get("right_gap_text", "-"), f.get("reading")))
     msg = (report.get("anchor") or {}).get("message")
     parts.append("anchor list_omits: %s" % (msg or "reproduces the earlier numbers"))
     if not report:
@@ -968,12 +989,12 @@ def _eval_run(run: str, run_id: str, models: list, timeout_s: int) -> dict:
         evalset = run_dir / "evalset.jsonl"
         say(run_checked(["python", "-m", "halo_shop", spec.get("evalset", "evalset"), "--seed", str(spec["seed"]),
                          "--out", str(evalset)], env_t, stage, "building the evalset").strip())
-        if spec.get("evalset_ids_sha256"):  # eval-format: the very cases eval-heldout scored, or nothing runs
+        if spec.get("evalset_ids_sha256"):  # eval-format, eval-carryover: the pinned cases, or nothing runs
             got = evalset_ids_sha256(evalset)
             if got != spec["evalset_ids_sha256"]:
-                raise Stop(stage, "the evalset's case ids differ from eval-heldout's (sha256 %s, expected %s); the "
-                                  "models would not be scored on the same cases" % (got, spec["evalset_ids_sha256"]))
-            say("evalset case ids are eval-heldout's (sha256 %s)" % got)
+                raise Stop(stage, "the evalset's case ids differ from the pinned ones (sha256 %s, expected %s); the "
+                                  "models would not be scored on the planned cases" % (got, spec["evalset_ids_sha256"]))
+            say("evalset case ids are the pinned ones (sha256 %s)" % got)
 
         # Which models can run at all, decided up front so the time plan reserves time only for those.
         stage = "model_check"
@@ -1030,7 +1051,7 @@ def _eval_run(run: str, run_id: str, models: list, timeout_s: int) -> dict:
             say("vLLM is healthy after %d s" % mres["vllm_start_s"])
 
             stage = "eval_" + label
-            later = len(runnable) - i - 1
+            later = models_to_reserve(runnable, i, spec.get("unreserved", ()))
             stop_train_at = train_cut_time(stop_all_at, later, EVAL_VLLM_RESERVE_SECONDS, heldout_reserve)
             say("STAGE %s: train-kind episodes start until %.1f min, any episode until %.1f min (from container start)"
                 % (stage, (stop_train_at - t0) / 60, (stop_all_at - t0) / 60))

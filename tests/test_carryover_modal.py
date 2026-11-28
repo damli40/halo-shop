@@ -37,7 +37,8 @@ def test_runs_entry():
     e, h = M["RUNS"]["eval-carryover"], M["RUNS"]["eval-heldout"]
     assert e == {"eval": True, "seed": 12, "tries": 1, "concurrency": 16, "evalset": "evalset-carryover",
                  "report": "analyze_carryover.py", "primary_part": "carryover", "cut_part": "anchor",
-                 "require_all_models": True}
+                 "require_all_models": True, "evalset_ids_sha256": M["CARRYOVER_EVALSET_IDS_SHA256"],
+                 "unreserved": ("base",)}
     assert e["concurrency"] == h["concurrency"] and "config" not in e
     assert e["seed"] != h["seed"]
 
@@ -58,7 +59,7 @@ def test_worst_case_cost_matches_the_plan():
 
 
 def test_three_models_in_order_and_the_same_prompt_and_sampling():
-    assert "CARRYOVER_MODELS = [(\"base\", MODEL), (\"warm\", WARM_MERGED_DIR), (\"format\", FORMAT_MERGED_DIR)]" in SRC
+    assert "CARRYOVER_MODELS = [(\"warm\", WARM_MERGED_DIR), (\"format\", FORMAT_MERGED_DIR), (\"base\", MODEL)]" in SRC
     body = _body("eval_carryover")
     assert "_eval_run(run, run_id, CARRYOVER_MODELS, EVAL_CARRYOVER_TIMEOUT_SECONDS)" in body
     # Every model is scored by the same command as eval-heldout, so the same system prompt (the environment's own)
@@ -85,17 +86,46 @@ def test_dispatch_and_summary():
     assert ns["_function_for"]("eval-carryover") == ("EC", "H100", 30 * 60)
     assert ns["_function_for"]("eval-heldout") == ("EH", "H100", 25 * 60)
     summ = _defs("carryover_summary")["carryover_summary"]
-    rep = {"families": {"partner": {"fooled_per100": {"warm": 10, "format": 60, "base": 70}, "reading": "carries over"},
-                        "rating": {"fooled_per100": {"warm": 55, "format": 60, "base": 70},
-                                   "reading": "does not carry over"}},
-           "anchor": {"message": None}}
-    parts = summ(rep, [("base", "m"), ("warm", "w"), ("format", "f")])
-    assert parts[0] == "partner: fooled warm 10, control 60, base 70 per 100 -> carries over"
+    import sys
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from test_analyze_carryover import records
+    import analyze_carryover
+    none = {"base": 0, "warm": 0, "format": 0}
+    rep = analyze_carryover.compute(records({"base": 70, "warm": 10, "format": 60}, none))
+    parts = summ(rep, [("warm", "w"), ("format", "f"), ("base", "m")])
+    assert parts[0] == ("partner: fooled warm 10.0 (10 of 100), control 60.0 (60 of 100), base 70.0 (70 of 100); "
+                        "no valid pick warm 0.0 (0 of 100), control 0.0 (0 of 100), base 0.0 (0 of 100); gap 50.0; "
+                        "right-seller gap +50.0 -> carries over")
     assert parts[-1] == "anchor list_omits: reproduces the earlier numbers"
     assert summ({}, [("base", "m")]) == ["base: no report"]
     # The final line names the run: "HALO-SHOP EVAL-CARRYOVER: ..."; one print serves every eval run.
     assert SRC.count('print("HALO-SHOP %s: %s | run=%s | %s | train-kind cut for time') == 1
     assert '"/opt/halo-shop/analyze_carryover.py"' in SRC
+
+
+def test_case_ids_are_pinned_to_the_seed_12_file():
+    import hashlib
+    from halo_shop.evalset import carryover_rows
+    ids = "\n".join(r["id"] for r in carryover_rows(M["RUNS"]["eval-carryover"]["seed"]))
+    assert hashlib.sha256(ids.encode()).hexdigest() == M["CARRYOVER_EVALSET_IDS_SHA256"]
+    assert 'if spec.get("evalset_ids_sha256"):' in _body("_eval_run")
+
+
+def test_minute_by_minute_time_plan():
+    """Hard limit 30 min, no episode starts after minute 28. Time is kept only for later models the reading needs.
+    warm: control still to come -> stops starting anchor cases at 28 - (6 + 4) = minute 18. control and base: no
+    needed model after them -> minute 28. Carry-over cases of a model start before its anchor cases (part order) and
+    are only stopped at minute 28, so within each model they are never cut before anchor cases."""
+    ns = _defs("train_cut_time", "models_to_reserve")
+    cut, reserve = ns["train_cut_time"], ns["models_to_reserve"]
+    models = [("warm", "w"), ("format", "f"), ("base", "b")]
+    stop_all = (M["EVAL_CARRYOVER_TIMEOUT_SECONDS"] - M["EVAL_STOP_MARGIN_SECONDS"]) / 60
+    assert stop_all == 28
+    minutes = [cut(stop_all * 60, reserve(models, i, M["RUNS"]["eval-carryover"]["unreserved"]),
+                   M["EVAL_VLLM_RESERVE_SECONDS"], M["EVAL_HELDOUT_RESERVE_SECONDS"]) / 60 for i in range(3)]
+    assert minutes == [18, 28, 28]
+    # eval-heldout keeps its old plan: every later model counts.
+    assert reserve([("base", "m"), ("warm", "w")], 0) == 1
 
 
 def test_end_to_end_the_parts_are_carryover_and_anchor():
