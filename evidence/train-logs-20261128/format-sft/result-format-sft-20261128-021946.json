@@ -1,0 +1,13 @@
+{
+ "run": "format-sft",
+ "run_id": "format-sft-20261128-021946",
+ "verdict": "PASS",
+ "stage": "done",
+ "loss_first": 1.005,
+ "loss_last": 0.007672,
+ "adapter": "/outputs/halo-shop-format/checkpoints/checkpoint-50",
+ "merged": "/outputs/halo-shop-format/merged",
+ "steps": 50,
+ "minutes": 3.9,
+ "est_cost_usd": 0.31
+}

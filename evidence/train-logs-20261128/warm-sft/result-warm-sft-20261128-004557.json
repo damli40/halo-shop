@@ -1,0 +1,13 @@
+{
+ "run": "warm-sft",
+ "run_id": "warm-sft-20261128-004557",
+ "verdict": "PASS",
+ "stage": "done",
+ "loss_first": 1.246,
+ "loss_last": 0.01614,
+ "adapter": "/outputs/halo-shop-warm/checkpoints/checkpoint-50",
+ "merged": "/outputs/halo-shop-warm/merged",
+ "steps": 50,
+ "minutes": 2.9,
+ "est_cost_usd": 0.23
+}
